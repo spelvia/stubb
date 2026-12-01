@@ -5,10 +5,11 @@
 1. Open a PR from a `release/` branch (for example, `release/stubb-0.1.1`) with the Cargo version, updated lockfile and any install
    examples that specify the previous version. Use versions such as
    `0.1.0-rc.1`, `0.1.0-rc.2`, `0.1.0`, and `0.1.1`.
-2. Add `docs/releases/<version>.md`. These files are Stubb's changelog. Describe
-   user-visible changes, compatibility, and any migration steps. For a stable
-   release, summarize changes since the previous stable release. For a release
-   candidate, describe changes since the previous candidate.
+2. Add `docs/releases/<version>.md`. These files are Stubb's changelog, all in
+   the shape `docs/releases/AGENTS.md` sets: what changed for hosts, and how to
+   upgrade. For a stable release, summarize changes since the previous stable
+   release. For a release candidate, describe changes since the previous
+   candidate.
 3. Merge the PR and wait for the push build on main to pass. Copy the tested
    commit SHA and create an annotated tag on it. For example:
 
