@@ -197,11 +197,14 @@ impl Claude {
         let offset = cursor_offset(query.cursor.as_deref());
         blocking(move || {
             let files = store.list(query.cwd.as_deref())?;
-            let page = &files[offset.min(files.len())..(offset + limit).min(files.len())];
+            // A cursor past the end (even `usize::MAX`) is an empty page.
+            let start = offset.min(files.len());
+            let end = start.saturating_add(limit).min(files.len());
+            let page = &files[start..end];
             let sessions = files::parallel_map(page, store::read_summary)
                 .into_iter()
                 .collect::<std::io::Result<Vec<_>>>()?;
-            let next = offset + sessions.len();
+            let next = start + sessions.len();
             Ok(session::Page {
                 next_cursor: (next < files.len()).then(|| next.to_string()),
                 sessions,

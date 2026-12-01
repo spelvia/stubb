@@ -539,8 +539,9 @@ impl Provider for AcpProvider {
         self.id
     }
 
-    /// Known once the agent has been reached, for example by listing its
-    /// sessions or by [`probe`](super::probe); none before that. Stored
+    /// Known once this provider has reached the agent, for example by
+    /// listing its sessions or reading its catalog; none before that
+    /// ([`probe`](super::probe) connects on its own and tells nothing here). Stored
     /// history is not read through ACP, so `list_turns` is always `false`.
     fn capabilities(&self) -> crate::provider::Capabilities {
         let known = self.capabilities.lock().expect("capabilities lock");
