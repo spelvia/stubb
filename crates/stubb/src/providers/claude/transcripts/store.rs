@@ -6,10 +6,12 @@
 //! an ASCII letter or digit replaced by `-`. The format is Claude Code's own
 //! and undocumented, so it is parsed tolerantly: unknown entries are skipped.
 
+use std::borrow::Cow;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::core::runtime::files::{modified_secs, subdirectories, timestamp_millis};
@@ -112,53 +114,154 @@ pub(in crate::providers::claude) fn summary(
     file: &SessionFile,
     entries: &[Value],
 ) -> session::Summary {
-    let mut preview = None;
-    let mut custom_title = None;
-    let mut ai_title = None;
-    let mut cwd = None;
-    let mut model = None;
-    let mut created = None;
+    let mut summary = Summarizer::default();
     for entry in entries {
-        let text = |key: &str| entry.get(key).and_then(Value::as_str);
-        if created.is_none() {
-            created = text("timestamp").and_then(timestamp_millis);
-        }
-        if cwd.is_none() {
-            cwd = text("cwd").map(PathBuf::from);
-        }
-        match text("type") {
-            Some("custom-title") => custom_title = text("customTitle").map(str::to_owned),
-            Some("ai-title") => ai_title = text("aiTitle").map(str::to_owned),
-            Some("user") if preview.is_none() && is_main(entry) => {
-                preview = entry
-                    .get("message")
-                    .and_then(|message| message.get("content"))
-                    .and_then(first_text);
+        summary.add(Head::of(entry));
+    }
+    summary.finish(file)
+}
+
+/// The summary of a session file, read line by line. Most lines are only
+/// scanned for the few fields a summary needs rather than parsed into a
+/// [`Value`], which makes listing large transcripts several times faster.
+pub(in crate::providers::claude) fn read_summary(
+    file: &SessionFile,
+) -> io::Result<session::Summary> {
+    let reader = BufReader::new(fs::File::open(&file.path)?);
+    let mut summary = Summarizer::default();
+    for line in reader.lines().map_while(Result::ok) {
+        match serde_json::from_str::<Head<'_>>(&line) {
+            // The preview needs the message content, which the fast form
+            // skips; it is found within the first few lines.
+            Ok(head) if !(summary.preview.is_none() && head.is_main_user()) => summary.add(head),
+            // Fields of an unexpected type, or the first user message.
+            _ => {
+                if let Ok(entry) = serde_json::from_str::<Value>(&line) {
+                    summary.add(Head::of(&entry));
+                }
             }
-            Some("assistant") if is_main(entry) => {
-                let name = entry
-                    .get("message")
-                    .and_then(|message| message.get("model"))
-                    .and_then(Value::as_str);
+        }
+    }
+    Ok(summary.finish(file))
+}
+
+/// The fields of one transcript entry a summary reads.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Head<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
+    is_sidechain: Option<bool>,
+    is_meta: Option<bool>,
+    #[serde(borrow)]
+    custom_title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    ai_title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    message: Option<MessageHead<'a>>,
+    /// The first text of a user message, read only from a parsed entry.
+    #[serde(skip)]
+    text: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct MessageHead<'a> {
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
+}
+
+impl<'a> Head<'a> {
+    /// Reads the fields from a parsed entry, ignoring any of the wrong type.
+    fn of(entry: &'a Value) -> Self {
+        let text = |key: &str| entry.get(key).and_then(Value::as_str).map(Cow::Borrowed);
+        let flag = |key: &str| entry.get(key).and_then(Value::as_bool);
+        let message = entry.get("message");
+        let kind = text("type");
+        Self {
+            text: (kind.as_deref() == Some("user"))
+                .then(|| {
+                    message
+                        .and_then(|message| message.get("content"))
+                        .and_then(first_text)
+                })
+                .flatten(),
+            kind,
+            timestamp: text("timestamp"),
+            cwd: text("cwd"),
+            is_sidechain: flag("isSidechain"),
+            is_meta: flag("isMeta"),
+            custom_title: text("customTitle"),
+            ai_title: text("aiTitle"),
+            message: message.map(|message| MessageHead {
+                model: message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(Cow::Borrowed),
+            }),
+        }
+    }
+
+    /// See [`is_main`].
+    fn is_main(&self) -> bool {
+        self.is_sidechain != Some(true) && self.is_meta != Some(true)
+    }
+
+    fn is_main_user(&self) -> bool {
+        self.kind.as_deref() == Some("user") && self.is_main()
+    }
+}
+
+/// Collects a summary from a transcript's entries, in order.
+#[derive(Default)]
+struct Summarizer {
+    preview: Option<String>,
+    custom_title: Option<String>,
+    ai_title: Option<String>,
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    created: Option<i64>,
+}
+
+impl Summarizer {
+    fn add(&mut self, head: Head<'_>) {
+        if self.created.is_none() {
+            self.created = head.timestamp.as_deref().and_then(timestamp_millis);
+        }
+        if self.cwd.is_none() {
+            self.cwd = head.cwd.as_deref().map(PathBuf::from);
+        }
+        match head.kind.as_deref() {
+            Some("custom-title") => self.custom_title = head.custom_title.map(Cow::into_owned),
+            Some("ai-title") => self.ai_title = head.ai_title.map(Cow::into_owned),
+            Some("user") if self.preview.is_none() && head.is_main() => self.preview = head.text,
+            Some("assistant") if head.is_main() => {
+                let name = head.message.and_then(|message| message.model);
                 if let Some(name) = name.filter(|name| !name.starts_with('<')) {
-                    model = Some(name.to_owned());
+                    self.model = Some(name.into_owned());
                 }
             }
             _ => {}
         }
     }
-    session::Summary {
-        id: file.id.clone(),
-        provider: crate::providers::claude::PROVIDER_ID.to_owned(),
-        title: custom_title.or(ai_title),
-        preview: preview.unwrap_or_default(),
-        cwd: cwd.unwrap_or_default(),
-        model,
-        effort: None,
-        status: session::Status::NotLoaded,
-        created_at: created.map_or(file.modified, |ms| ms / 1000),
-        updated_at: file.modified,
-        source: None,
+
+    fn finish(self, file: &SessionFile) -> session::Summary {
+        session::Summary {
+            id: file.id.clone(),
+            provider: crate::providers::claude::PROVIDER_ID.to_owned(),
+            title: self.custom_title.or(self.ai_title),
+            preview: self.preview.unwrap_or_default(),
+            cwd: self.cwd.unwrap_or_default(),
+            model: self.model,
+            effort: None,
+            status: session::Status::NotLoaded,
+            created_at: self.created.map_or(file.modified, |ms| ms / 1000),
+            updated_at: file.modified,
+            source: None,
+        }
     }
 }
 
@@ -234,5 +337,44 @@ mod tests {
         assert_eq!(summary.cwd, PathBuf::from("/repo"));
         assert_eq!(summary.model.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!((summary.created_at, summary.updated_at), (10, 99));
+    }
+
+    #[test]
+    fn reads_the_same_summary_line_by_line() {
+        let dir = std::env::temp_dir().join(format!("stubb-summary-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = vec![
+            json!({ "type": "queue-operation", "timestamp": "1970-01-01T00:00:10.000Z" }),
+            // A tool result before the first text, and a meta message.
+            json!({ "type": "user", "cwd": "/repo", "message": { "content": [{ "type": "tool_result" }] } }),
+            json!({ "type": "user", "isMeta": true, "message": { "content": "injected" } }),
+            json!({ "type": "user", "message": { "content": [{ "type": "text", "text": "fix the \"bug\"" }] } }),
+            json!({ "type": "assistant", "message": { "model": "claude-sonnet-4-6", "content": [] } }),
+            // A side chain's model and a synthetic one are not the session's.
+            json!({ "type": "assistant", "isSidechain": true, "message": { "model": "claude-haiku-4-5" } }),
+            json!({ "type": "assistant", "message": { "model": "<synthetic>" } }),
+            // Fields of an unexpected type are ignored, not the whole line.
+            json!({ "type": "ai-title", "aiTitle": "Bug fix", "cwd": 7, "message": "text" }),
+            json!({ "type": "custom-title", "customTitle": "Renamed" }),
+        ];
+        let path = dir.join("s1.jsonl");
+        let mut text: String = entries.iter().map(|entry| format!("{entry}\n")).collect();
+        text.push_str("{\"type\": \"user\", partly written");
+        fs::write(&path, text).unwrap();
+        let file = SessionFile {
+            id: "s1".into(),
+            path,
+            modified: 99,
+        };
+
+        let read = read_summary(&file).unwrap();
+        let parsed = summary(&file, &entries);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read, parsed);
+        assert_eq!(read.title.as_deref(), Some("Renamed"));
+        assert_eq!(read.preview, "fix the \"bug\"");
+        assert_eq!(read.cwd, PathBuf::from("/repo"));
+        assert_eq!(read.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(read.created_at, 10);
     }
 }

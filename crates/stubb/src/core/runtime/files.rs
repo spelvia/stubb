@@ -20,6 +20,31 @@ where
         .map_err(|error| Error::Io(io::Error::other(error)))?
 }
 
+/// `work` applied to each item on a few threads, in the items' order. For
+/// reading many session files at once, where each read is independent.
+pub(crate) fn parallel_map<T, U, F>(items: &[T], work: F) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(&T) -> U + Sync,
+{
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(8));
+    if threads < 2 || items.len() < 2 {
+        return items.iter().map(work).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(|| part.iter().map(&work).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("parallel_map worker"))
+            .collect()
+    })
+}
+
 /// The offset encoded in a page cursor; Stubb's file-backed cursors are offsets.
 pub(crate) fn cursor_offset(cursor: Option<&str>) -> usize {
     cursor.and_then(|cursor| cursor.parse().ok()).unwrap_or(0)

@@ -134,10 +134,12 @@ impl Pi {
         let offset = cursor_offset(query.cursor.as_deref());
         blocking(move || {
             let files = store.list(query.cwd.as_deref())?;
-            let page = files.iter().skip(offset).take(limit);
-            let sessions = page
-                .map(|file| Ok(store::summary(file, &files::read_entries(&file.path)?)))
-                .collect::<std::io::Result<Vec<_>>>()?;
+            let page = &files[offset.min(files.len())..(offset + limit).min(files.len())];
+            let sessions = files::parallel_map(page, |file| {
+                Ok(store::summary(file, &files::read_entries(&file.path)?))
+            })
+            .into_iter()
+            .collect::<std::io::Result<Vec<_>>>()?;
             let next = offset + sessions.len();
             Ok(session::Page {
                 next_cursor: (next < files.len()).then(|| next.to_string()),
@@ -491,7 +493,7 @@ impl Provider for Pi {
     }
 
     fn capabilities(&self) -> crate::provider::Capabilities {
-        crate::provider::Capabilities { fork_session: true }
+        crate::provider::Capabilities::STORED
     }
 
     fn fork_session<'a>(

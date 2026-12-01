@@ -539,6 +539,19 @@ impl Provider for AcpProvider {
         self.id
     }
 
+    /// Known once the agent has been reached, for example by listing its
+    /// sessions or by [`probe`](super::probe); none before that. Stored
+    /// history is not read through ACP, so `list_turns` is always `false`.
+    fn capabilities(&self) -> crate::provider::Capabilities {
+        let known = self.capabilities.lock().expect("capabilities lock");
+        crate::provider::Capabilities {
+            list_sessions: known
+                .as_ref()
+                .is_some_and(|known| known.session_capabilities.list.is_some()),
+            ..Default::default()
+        }
+    }
+
     fn catalog(&self) -> BoxFuture<'_, Result<Catalog>> {
         Box::pin(AcpProvider::catalog(self))
     }
