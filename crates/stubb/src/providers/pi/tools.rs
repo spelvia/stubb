@@ -32,6 +32,15 @@ pub(super) fn detail(name: &str, args: &Value, result: Option<&Value>, failed: b
                     .map_or_else(|| edits_diff(args), str::to_owned),
             }],
         },
+        // Reading a skill's SKILL.md is how Pi loads it.
+        "read" if crate::turn::skill_at(std::path::Path::new(text("path"))).is_some() => {
+            ToolDetail::Skill {
+                name: crate::turn::skill_at(std::path::Path::new(text("path"))).unwrap_or_default(),
+                path: Some(PathBuf::from(text("path"))),
+                arguments: None,
+                output,
+            }
+        }
         // Write creates or replaces the whole file.
         "write" => ToolDetail::FileChange {
             changes: vec![FileChange {
@@ -106,6 +115,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reading_a_skill_loads_it() {
+        assert!(matches!(
+            detail("read", &json!({ "path": "/home/me/.pi/skills/brave-search/SKILL.md" }), None, false),
+            ToolDetail::Skill { name, path: Some(path), .. }
+                if name == "brave-search" && path.ends_with("brave-search/SKILL.md")
+        ));
+        assert!(matches!(
+            detail("read", &json!({ "path": "src/main.rs" }), None, false),
+            ToolDetail::Other { name, .. } if name == "read"
+        ));
+    }
 
     #[test]
     fn maps_known_tools() {

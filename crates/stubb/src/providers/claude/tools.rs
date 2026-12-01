@@ -33,6 +33,18 @@ pub(super) fn detail(
         "Edit" | "MultiEdit" | "Write" => ToolDetail::FileChange {
             changes: file_changes(name, input),
         },
+        // `skill` now, `command` in earlier Claude Code versions.
+        "Skill" => ToolDetail::Skill {
+            name: [text("skill"), text("command")]
+                .into_iter()
+                .find(|name| !name.is_empty())
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_owned(),
+            path: None,
+            arguments: Some(text("args").to_owned()).filter(|args| !args.is_empty()),
+            output,
+        },
         _ => match name
             .strip_prefix("mcp__")
             .and_then(|rest| rest.split_once("__"))
@@ -123,6 +135,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_skill_names_what_it_loads() {
+        let result = json!("Launching skill: release-notes");
+        assert!(matches!(
+            detail("Skill", &json!({ "skill": "release-notes", "args": "0.2.0" }), Some(&result), false),
+            ToolDetail::Skill { name, arguments: Some(args), output: Some(out), path: None }
+                if name == "release-notes" && args == "0.2.0" && out.contains("Launching")
+        ));
+        // Earlier Claude Code versions named it `command`.
+        assert!(matches!(
+            detail("Skill", &json!({ "command": "/pdf" }), None, false),
+            ToolDetail::Skill { name, arguments: None, .. } if name == "pdf"
+        ));
+    }
 
     #[test]
     fn notebook_changes_keep_cell_identity_and_source() {
