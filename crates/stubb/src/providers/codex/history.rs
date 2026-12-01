@@ -95,11 +95,21 @@ pub(super) fn item(raw: Value) -> Item {
                 id: item.id,
                 status: item.status.into(),
                 duration_ms: item.duration_ms,
-                detail: ToolDetail::Command {
-                    command: item.command,
-                    cwd: item.cwd,
-                    output: item.aggregated_output,
-                    exit_code: item.exit_code,
+                // A command that only reads a skill's SKILL.md is Codex
+                // loading that skill.
+                detail: match skill_read(&item.command_actions) {
+                    Some((name, path)) => ToolDetail::Skill {
+                        name,
+                        path: Some(path),
+                        arguments: None,
+                        output: item.aggregated_output,
+                    },
+                    None => ToolDetail::Command {
+                        command: item.command,
+                        cwd: item.cwd,
+                        output: item.aggregated_output,
+                        exit_code: item.exit_code,
+                    },
                 },
             })
         }),
@@ -133,6 +143,20 @@ pub(super) fn item(raw: Value) -> Item {
         kind,
         raw,
     })
+}
+
+/// The skill a command loads: its name and `SKILL.md`, when every part of
+/// the command reads that one file.
+fn skill_read(actions: &[types::CommandAction]) -> Option<(String, std::path::PathBuf)> {
+    let mut paths = actions.iter().map(|action| match action {
+        types::CommandAction::Read { path: Some(path) } => Some(path),
+        _ => None,
+    });
+    let first = paths.next()??;
+    if !paths.all(|path| path == Some(first)) {
+        return None;
+    }
+    Some((crate::turn::skill_at(first)?, first.clone()))
 }
 
 /// Codex's `McpToolCallResult`: content blocks and structured content.
@@ -211,6 +235,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_command_that_only_reads_a_skill_loads_it() {
+        let item = |actions: serde_json::Value| {
+            item(json!({
+                "type": "commandExecution", "id": "c1",
+                "command": "/bin/zsh -lc 'sed -n 1,200p /repo/.codex/skills/deploy/SKILL.md'",
+                "cwd": "/repo", "status": "completed", "aggregatedOutput": "# Deploy",
+                "exitCode": 0, "commandActions": actions,
+            }))
+        };
+        let path = "/repo/.codex/skills/deploy/SKILL.md";
+        assert!(matches!(
+            item(json!([{ "type": "read", "command": "sed -n 1,200p", "name": "SKILL.md", "path": path }])),
+            Item::ToolCall(ToolCall { detail: ToolDetail::Skill { name, output: Some(out), .. }, .. })
+                if name == "deploy" && out == "# Deploy"
+        ));
+        // Reading it alongside something else is a command.
+        assert!(matches!(
+            item(json!([
+                { "type": "read", "command": "cat", "name": "SKILL.md", "path": path },
+                { "type": "listFiles", "command": "ls", "path": "/repo" },
+            ])),
+            Item::ToolCall(ToolCall {
+                detail: ToolDetail::Command { .. },
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn maps_a_turn_with_tools_and_unknown_items() {

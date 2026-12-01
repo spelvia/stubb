@@ -570,7 +570,7 @@ impl Provider for Codex {
     }
 
     fn capabilities(&self) -> crate::provider::Capabilities {
-        crate::provider::Capabilities { fork_session: true }
+        crate::provider::Capabilities::STORED
     }
 
     fn fork_session<'a>(

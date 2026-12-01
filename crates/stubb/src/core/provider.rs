@@ -185,6 +185,24 @@ pub struct Capabilities {
     /// [`Provider::fork_session`] works.
     #[serde(default)]
     pub fork_session: bool,
+    /// [`Provider::list_sessions`] and [`Provider::read_session`] work, so
+    /// a host can offer to browse or import the agent's stored sessions.
+    #[serde(default)]
+    pub list_sessions: bool,
+    /// [`Provider::list_turns`] works, so a stored session's history can be
+    /// read without loading it.
+    #[serde(default)]
+    pub list_turns: bool,
+}
+
+impl Capabilities {
+    /// Every operation on stored sessions, for providers that read their
+    /// agent's session store.
+    pub(crate) const STORED: Self = Self {
+        fork_session: true,
+        list_sessions: true,
+        list_turns: true,
+    };
 }
 
 #[cfg(test)]
@@ -243,10 +261,9 @@ mod tests {
 
     #[test]
     fn capabilities_serialize_in_camel_case() {
-        let capabilities = Capabilities { fork_session: true };
         assert_eq!(
-            serde_json::to_value(capabilities).unwrap(),
-            serde_json::json!({ "forkSession": true })
+            serde_json::to_value(Capabilities::STORED).unwrap(),
+            serde_json::json!({ "forkSession": true, "listSessions": true, "listTurns": true })
         );
         let read: Capabilities = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(read, Capabilities::default());

@@ -173,6 +173,22 @@ pub enum ToolDetail {
     },
     /// A call to a tool of an MCP server, with its result.
     McpCall(McpCall),
+    /// A skill the agent loaded: its instructions (`SKILL.md`) read into
+    /// the conversation. Claude Code's `Skill` tool; a Codex or Pi read of
+    /// a skill's `SKILL.md`.
+    Skill {
+        /// The skill's name (for a file read, its folder's).
+        name: String,
+        /// Its `SKILL.md`, when the agent read it as a file.
+        #[serde(default)]
+        path: Option<PathBuf>,
+        /// What the agent passed to it, if anything.
+        #[serde(default)]
+        arguments: Option<String>,
+        /// What loading it returned (the instructions, or a note).
+        #[serde(default)]
+        output: Option<String>,
+    },
     /// Any other tool, identified by the provider's tool name.
     Other {
         name: String,
@@ -476,6 +492,16 @@ pub enum CompactionTrigger {
     /// A trigger this version of Stubb does not know (deserialization only).
     #[serde(other)]
     Unknown,
+}
+
+/// The skill whose instructions are at `path`: its folder's name, when the
+/// file is a skill's `SKILL.md`.
+pub(crate) fn skill_at(path: &std::path::Path) -> Option<String> {
+    if path.file_name()? != "SKILL.md" {
+        return None;
+    }
+    let name = path.parent()?.file_name()?.to_str()?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[cfg(test)]

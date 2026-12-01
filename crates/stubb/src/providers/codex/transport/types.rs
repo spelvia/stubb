@@ -340,6 +340,21 @@ pub(crate) struct CommandExecutionItem {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// What Codex parsed the command into: reads, searches, listings.
+    #[serde(default)]
+    pub command_actions: Vec<CommandAction>,
+}
+
+/// One part of a command as Codex parsed it; only reads matter here.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum CommandAction {
+    Read {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Deserialize)]

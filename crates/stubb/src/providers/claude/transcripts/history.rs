@@ -228,7 +228,9 @@ fn set_output(
     failed: bool,
 ) {
     match detail {
-        turn::ToolDetail::Command { output, .. } | turn::ToolDetail::Other { output, .. } => {
+        turn::ToolDetail::Command { output, .. }
+        | turn::ToolDetail::Other { output, .. }
+        | turn::ToolDetail::Skill { output, .. } => {
             *output = value;
         }
         turn::ToolDetail::McpCall(call) if failed => call.error = value,
@@ -291,6 +293,28 @@ mod tests {
             matches!(&turns[0].items[3], Item::AgentMessage { text, .. } if text == "One file.")
         );
         assert_eq!(turns[1].id, "u2");
+    }
+
+    #[test]
+    fn a_stored_skill_keeps_what_it_loaded() {
+        let turns = turns(&[
+            entry("user", "u1", json!("write the release notes")),
+            entry(
+                "assistant",
+                "a1",
+                json!([{ "type": "tool_use", "id": "s1", "name": "Skill", "input": { "skill": "release-notes" } }]),
+            ),
+            entry(
+                "user",
+                "r1",
+                json!([{ "type": "tool_result", "tool_use_id": "s1", "content": "Launching skill: release-notes" }]),
+            ),
+        ]);
+        assert!(matches!(
+            &turns[0].items[1],
+            Item::ToolCall(ToolCall { status: ToolStatus::Completed, detail: turn::ToolDetail::Skill { name, output: Some(out), .. }, .. })
+                if name == "release-notes" && out == "Launching skill: release-notes"
+        ));
     }
 
     #[test]
