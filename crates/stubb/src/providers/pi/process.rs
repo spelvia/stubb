@@ -47,6 +47,8 @@ pub(super) struct Launch<'a> {
     pub environment: &'a Environment,
     pub cwd: &'a Path,
     pub conversation: Conversation<'a>,
+    /// `--append-system-prompt`.
+    pub append_system_prompt: Option<&'a str>,
 }
 
 pub(super) struct PiProcess {
@@ -95,6 +97,9 @@ impl PiProcess {
             Conversation::Resume { path } => {
                 command.arg("--session").arg(path);
             }
+        }
+        if let Some(prompt) = launch.append_system_prompt {
+            command.arg("--append-system-prompt").arg(prompt);
         }
 
         let mut child = command.spawn().map_err(|source| {

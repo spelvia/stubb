@@ -62,6 +62,8 @@ pub(super) struct Launch<'a> {
     pub forward_requests: bool,
     /// Folders outside `cwd` it may read (`--add-dir`).
     pub additional_directories: &'a [PathBuf],
+    /// `--append-system-prompt`.
+    pub append_system_prompt: Option<&'a str>,
     /// `--permission-mode`; `None` keeps Claude Code's own.
     pub permission_mode: Option<super::PermissionMode>,
     /// `--thinking-display`; `None` keeps Claude Code's own.
@@ -166,6 +168,9 @@ impl ClaudeProcess {
         }
         for directory in launch.additional_directories {
             command.arg("--add-dir").arg(directory);
+        }
+        if let Some(prompt) = launch.append_system_prompt {
+            command.arg("--append-system-prompt").arg(prompt);
         }
         if let Some(fast_mode) = launch.fast_mode {
             command.args(["--settings", &json!({ "fastMode": fast_mode }).to_string()]);
@@ -945,6 +950,7 @@ mod tests {
                 fast_mode: None,
                 forward_requests,
                 additional_directories: &[],
+                append_system_prompt: None,
                 permission_mode: None,
                 thinking_display: None,
             })
@@ -976,6 +982,50 @@ mod tests {
             }
             panic!("the fake claude received no reply");
         }
+    }
+
+    #[tokio::test]
+    async fn an_appended_system_prompt_is_passed_as_its_own_argument() {
+        let folder = std::env::temp_dir().join(format!("stubb-append-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let executable = folder.join("claude");
+        crate::process::write_executable(
+            &executable,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\nIFS= read -r line\n",
+        );
+        let environment = Environment::inherit();
+        let prompt = "You run inside Ahab.\nUse `ahab tasks`.";
+        let process = ClaudeProcess::spawn(&Launch {
+            executable: &executable,
+            cwd: &folder,
+            config_dir: None,
+            environment: &environment,
+            conversation: Conversation::New { id: "session-1" },
+            model: None,
+            effort: None,
+            fast_mode: None,
+            forward_requests: false,
+            additional_directories: &[],
+            append_system_prompt: Some(prompt),
+            permission_mode: None,
+            thinking_display: None,
+        })
+        .unwrap();
+        let path = folder.join("args");
+        let mut args = String::new();
+        for _ in 0..100 {
+            args = std::fs::read_to_string(&path).unwrap_or_default();
+            if args.contains("--append-system-prompt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        process.close().await;
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(
+            args.contains("--append-system-prompt\nYou run inside Ahab.\nUse `ahab tasks`.\n"),
+            "{args}"
+        );
     }
 
     impl Drop for Fake {

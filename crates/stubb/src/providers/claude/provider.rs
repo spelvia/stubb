@@ -112,6 +112,7 @@ impl Claude {
             fast_mode: None,
             forward_requests: false,
             additional_directories: &[],
+            append_system_prompt: None,
             permission_mode: None,
             thinking_display: None,
         })?;
@@ -149,6 +150,7 @@ impl Claude {
             fast_mode: None,
             forward_requests: false,
             additional_directories: &[],
+            append_system_prompt: None,
             permission_mode: None,
             thinking_display: None,
         })?;
@@ -354,6 +356,7 @@ impl Claude {
             fast_mode: settings.fast_mode,
             forward_requests: settings.forward_requests,
             additional_directories: &settings.additional_directories,
+            append_system_prompt: settings.append_system_prompt.as_deref(),
             permission_mode: permission_mode(&settings),
             thinking_display,
         };

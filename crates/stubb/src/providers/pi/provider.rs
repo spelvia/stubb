@@ -88,7 +88,7 @@ impl Pi {
 
     /// Models configured in Pi, read from a short-lived `pi` process.
     pub async fn catalog(&self) -> Result<Catalog> {
-        let process = self.spawn(&std::env::temp_dir(), Conversation::None)?;
+        let process = self.spawn(&std::env::temp_dir(), Conversation::None, None)?;
         let version = tokio::spawn(version(
             self.config.executable.clone(),
             self.config.environment.clone(),
@@ -275,13 +275,19 @@ impl Pi {
         }
     }
 
-    fn spawn(&self, cwd: &Path, conversation: Conversation<'_>) -> Result<PiProcess> {
+    fn spawn(
+        &self,
+        cwd: &Path,
+        conversation: Conversation<'_>,
+        append_system_prompt: Option<&str>,
+    ) -> Result<PiProcess> {
         PiProcess::spawn(&Launch {
             executable: &self.config.executable,
             agent_dir: self.config.agent_dir.as_deref(),
             environment: &self.config.environment,
             cwd,
             conversation,
+            append_system_prompt,
         })
     }
 
@@ -299,7 +305,11 @@ impl Pi {
                 reason: "Pi has no fast mode".to_owned(),
             });
         }
-        let process = self.spawn(&summary.cwd, conversation)?;
+        let process = self.spawn(
+            &summary.cwd,
+            conversation,
+            settings.append_system_prompt.as_deref(),
+        )?;
         let state = match self.apply(&process, &settings).await {
             Ok(state) => state,
             Err(error) => {

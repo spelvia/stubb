@@ -192,6 +192,9 @@ pub(crate) struct ThreadSettingsParams {
     /// Config overrides such as `model_reasoning_effort`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<HashMap<String, Value>>,
+    /// Added to Codex's own instructions, which stay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

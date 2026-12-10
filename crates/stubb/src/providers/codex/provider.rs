@@ -446,6 +446,7 @@ impl Codex {
             sandbox: permissions.and_then(Permissions::mode).map(str::to_owned),
             permissions: permissions.and_then(|p| p.profile.clone()),
             config: (!config.is_empty()).then_some(config),
+            developer_instructions: settings.append_system_prompt.clone(),
         })
     }
 
@@ -920,6 +921,25 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(serde_json::to_value(params).unwrap(), serde_json::json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_appended_system_prompt_is_the_threads_developer_instructions() {
+        let provider = Codex::new(CodexConfig::default());
+        let settings = session::Settings {
+            append_system_prompt: Some("You run inside Ahab.".into()),
+            ..Default::default()
+        };
+        for new_thread in [true, false] {
+            let params = provider
+                .settings_params(&settings, new_thread)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(params).unwrap(),
+                serde_json::json!({"developerInstructions": "You run inside Ahab."})
+            );
         }
     }
 
