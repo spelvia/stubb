@@ -313,6 +313,17 @@ impl Entry {
     /// its file name (`vibe-acp` for `./vibe-acp`), on `PATH` and then
     /// through the login shell: an agent installed through a package
     /// manager (Nix, Homebrew, uv) instead of the registry's archive.
+    /// How to start this agent from its binary installed on this computer
+    /// (found as [`availability`](Self::availability) finds it, by its
+    /// command's name), ignoring `npx` and `uvx`, which could start any
+    /// agent: for hosts that look for agents installed by hand. `None`
+    /// when the entry has no binary for this platform, or it is not found.
+    pub async fn installed(&self) -> Option<Launch> {
+        let binary = self.binary_for(platform()?)?;
+        let path = self.installed_binary().await?;
+        Some(binary_launch(binary, path))
+    }
+
     async fn installed_binary(&self) -> Option<PathBuf> {
         let binary = self.binary_for(platform()?)?;
         let name = Path::new(&binary.cmd).file_name()?;
@@ -689,6 +700,9 @@ mod tests {
             let launch = shell.resolve(None).await.unwrap();
             assert_eq!(launch.program, path);
             assert_eq!(launch.args, ["-c", "true"]);
+            assert_eq!(shell.installed().await, Some(launch));
+            // `npx` could start it, but nothing is installed.
+            assert_eq!(both.installed().await, None);
             // Not unpacked, and nothing called `both` is installed.
             let missing = both.check(Method::Binary, None).await;
             assert!(!missing.ready);
