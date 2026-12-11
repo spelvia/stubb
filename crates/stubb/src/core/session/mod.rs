@@ -309,7 +309,8 @@ pub struct Settings {
     /// what the host is and which tools it gives the agent; the agent's
     /// built-in prompt stays. Claude Code and Pi are given it with
     /// `--append-system-prompt`, Codex as the thread's developer
-    /// instructions. Added (ACP) agents have no way to take it: they ignore it.
+    /// instructions. ACP agents have no system prompt: a new session sends it
+    /// once, as a leading text block of its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
 }

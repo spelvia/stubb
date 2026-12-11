@@ -21,6 +21,10 @@ pub(super) struct AcpSession {
     pub(super) connection: Arc<Connection>,
     pub(super) session_id: wire::SessionId,
     pub(super) request_timeout: Duration,
+    /// [`Settings::append_system_prompt`](session::Settings::append_system_prompt)
+    /// of a new session, sent once, ahead of its first prompt. ACP has no
+    /// system prompt; a loaded session already holds them in its history.
+    pub(super) instructions: std::sync::Mutex<Option<String>>,
 }
 
 /// A finished turn as [`session::Event::TurnEnd`] reports it.
@@ -40,6 +44,13 @@ pub(super) fn ended_turn(
         duration_ms: Some((completed_at - started_at) * 1000),
         error,
     }
+}
+
+/// The host's instructions as a prompt's leading text block.
+fn instructions_block(instructions: &str) -> wire::ContentBlock {
+    wire::ContentBlock::Text(wire::TextContent::new(format!(
+        "<system-instructions>\n{instructions}\n</system-instructions>"
+    )))
 }
 
 impl AcpSession {
@@ -92,6 +103,9 @@ impl AcpSession {
             },
         });
 
+        if let Some(instructions) = self.instructions.lock().expect("instructions lock").take() {
+            prompt.insert(0, instructions_block(&instructions));
+        }
         let connection = Arc::clone(&self.connection);
         let request = wire::PromptRequest::new(self.session_id.clone(), prompt);
         tokio::spawn(async move {

@@ -456,6 +456,13 @@ impl AcpProvider {
             connection: Arc::clone(connection),
             session_id,
             request_timeout: self.config.request_timeout,
+            instructions: std::sync::Mutex::new(
+                resume
+                    .is_none()
+                    .then(|| settings.append_system_prompt.clone())
+                    .flatten()
+                    .filter(|text| !text.trim().is_empty()),
+            ),
         };
         Ok(Session::new(info, Arc::new(driver)))
     }

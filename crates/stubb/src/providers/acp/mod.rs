@@ -21,6 +21,12 @@
 //! agents run commands themselves. Images are sent only to agents that
 //! accept them.
 //!
+//! ACP has no system prompt. A new session's
+//! [`Settings::append_system_prompt`](crate::session::Settings::append_system_prompt)
+//! is sent once instead, as a leading `<system-instructions>` text block of
+//! its first prompt; a resumed or loaded session already holds it in its
+//! history.
+//!
 //! Models and efforts come from the session's configuration options of
 //! category `model` and `thought_level`; an agent without them has one
 //! model, `default`. Its modes (a `mode` option, or ACP session modes) are

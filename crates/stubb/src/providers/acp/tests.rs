@@ -11,6 +11,7 @@
 //! - `read <path>`: reads the file through the client and repeats it.
 //! - `write <path>`: writes `written` to the file through the client.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -384,9 +385,11 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
             async move |request: wire::PromptRequest, responder, cx: AgentCx| {
                 let prompt = serde_json::to_value(&request.prompt).unwrap();
                 f5.seen.lock().unwrap().prompts.push(prompt);
+                // The user's text is the last block: instructions may lead.
                 let text = request
                     .prompt
                     .iter()
+                    .rev()
                     .find_map(|block| match block {
                         wire::ContentBlock::Text(text) => Some(text.text.clone()),
                         _ => None,
@@ -992,6 +995,51 @@ async fn files_are_served_within_the_session_folder() {
     );
     session.close().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn instructions_lead_only_the_first_prompt_of_a_new_session() {
+    let fake = Arc::new(Fake::default());
+    let provider = provider(&fake);
+    let settings = session::Settings {
+        append_system_prompt: Some("You run inside a host.".into()),
+        ..Default::default()
+    };
+    let session = provider
+        .start_session(spec(settings.clone()))
+        .await
+        .unwrap();
+    let mut events = session.subscribe();
+    for _ in 0..2 {
+        session.send(turn::Input::text("hello")).await.unwrap();
+        turn_events(&mut events).await;
+    }
+    session.close().await.unwrap();
+    {
+        let prompts = &fake.seen.lock().unwrap().prompts;
+        assert_eq!(
+            prompts[0],
+            json!([
+                { "type": "text", "text": "<system-instructions>\nYou run inside a host.\n</system-instructions>" },
+                { "type": "text", "text": "hello" },
+            ])
+        );
+        assert_eq!(prompts[1], json!([{ "type": "text", "text": "hello" }]));
+    }
+
+    // A resumed session holds them in its history already.
+    let resumed = provider
+        .resume_session_in(SESSION, Path::new("/work/project"), settings)
+        .await
+        .unwrap();
+    let mut events = resumed.subscribe();
+    resumed.send(turn::Input::text("hello")).await.unwrap();
+    turn_events(&mut events).await;
+    assert_eq!(
+        fake.seen.lock().unwrap().prompts[2],
+        json!([{ "type": "text", "text": "hello" }])
+    );
+    resumed.close().await.unwrap();
 }
 
 #[tokio::test]
