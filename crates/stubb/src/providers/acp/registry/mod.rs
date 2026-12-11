@@ -304,19 +304,26 @@ impl Entry {
                         agent: self.id.clone(),
                         cmd: binary.cmd.clone(),
                     })?;
-                let mut launch = Launch::new(program).args(binary.args.iter().cloned());
-                for (name, value) in &binary.env {
-                    launch = launch.env(name, value);
-                }
-                Ok(launch)
+                Ok(binary_launch(binary, program))
             }
         }
     }
 
+    /// The binary's command found already installed on this computer, by
+    /// its file name (`vibe-acp` for `./vibe-acp`), on `PATH` and then
+    /// through the login shell: an agent installed through a package
+    /// manager (Nix, Homebrew, uv) instead of the registry's archive.
+    async fn installed_binary(&self) -> Option<PathBuf> {
+        let binary = self.binary_for(platform()?)?;
+        let name = Path::new(&binary.cmd).file_name()?;
+        crate::core::discovery::executable::resolve(Path::new(name)).await
+    }
+
     /// Checks cheaply whether each of the entry's methods works here: that
     /// `npx` or `uvx` can be found (on `PATH`, then through the login
-    /// shell), or that the binary is unpacked in `install_dir`. Nothing is
-    /// started or downloaded.
+    /// shell), or that the binary is unpacked in `install_dir` or its
+    /// command is installed already (found the same way, by its file
+    /// name). Nothing is started or downloaded.
     pub async fn availability(&self, install_dir: Option<&Path>) -> Vec<Availability> {
         let mut found = Vec::new();
         for method in self.methods(platform()) {
@@ -326,6 +333,9 @@ impl Entry {
     }
 
     async fn check(&self, method: Method, install_dir: Option<&Path>) -> Availability {
+        if method == Method::Binary {
+            return self.check_binary(install_dir).await;
+        }
         let launch = match self.launch(method, install_dir) {
             Ok(launch) => launch,
             Err(error) => {
@@ -356,13 +366,62 @@ impl Entry {
         }
     }
 
+    /// The binary unpacked in `install_dir`, or else its command installed
+    /// on this computer.
+    async fn check_binary(&self, install_dir: Option<&Path>) -> Availability {
+        let unpacked = match install_dir.map(|dir| self.launch(Method::Binary, Some(dir))) {
+            Some(Ok(launch)) => {
+                if crate::core::discovery::executable::is_executable(&launch.program) {
+                    Ok(launch.program)
+                } else {
+                    Err(format!("{} is not installed", launch.program.display()))
+                }
+            }
+            Some(Err(error)) => Err(error.to_string()),
+            None => Err(format!("{} is not unpacked", self.name)),
+        };
+        let path = match unpacked {
+            Ok(path) => Ok(path),
+            Err(unpacked) => match self.installed_binary().await {
+                Some(found) => Ok(found),
+                None => Err(match self.binary_for(platform().unwrap_or("unknown")) {
+                    Some(binary) => {
+                        let cmd = Path::new(&binary.cmd);
+                        let name = cmd.file_name().unwrap_or(cmd.as_os_str());
+                        format!("{unpacked}, and `{}` was not found", name.display())
+                    }
+                    None => unpacked,
+                }),
+            },
+        };
+        Availability {
+            method: Method::Binary,
+            ready: path.is_ok(),
+            detail: path.as_ref().err().cloned(),
+            path: path.ok(),
+        }
+    }
+
     /// The command for the first method that works here, in the order of
-    /// [`methods`](Self::methods): an installed binary, then `npx`, then
-    /// `uvx`. `npx` and `uvx` are given by the path they were found at.
+    /// [`methods`](Self::methods): an installed binary (unpacked in
+    /// `install_dir`, or installed on this computer), then `npx`, then
+    /// `uvx`. Each is given by the path it was found at.
     pub async fn resolve(&self, install_dir: Option<&Path>) -> Result<Launch, LaunchError> {
         let checks = self.availability(install_dir).await;
         if let Some(ready) = checks.iter().find(|check| check.ready) {
-            let mut launch = self.launch(ready.method, install_dir)?;
+            let mut launch = match (ready.method, &ready.path) {
+                // Found installed rather than unpacked: no install folder needed.
+                (Method::Binary, Some(path)) => {
+                    let binary = self
+                        .binary_for(platform().unwrap_or("unknown"))
+                        .ok_or_else(|| LaunchError::NoBinaryForPlatform {
+                            agent: self.id.clone(),
+                            platform: platform().unwrap_or("unknown").to_owned(),
+                        })?;
+                    binary_launch(binary, path.clone())
+                }
+                (method, _) => self.launch(method, install_dir)?,
+            };
             if let Some(path) = &ready.path {
                 launch.program.clone_from(path);
             }
@@ -382,6 +441,15 @@ impl Entry {
             detail,
         })
     }
+}
+
+/// How `binary` starts, as `program`.
+fn binary_launch(binary: &Binary, program: PathBuf) -> Launch {
+    let mut launch = Launch::new(program).args(binary.args.iter().cloned());
+    for (name, value) in &binary.env {
+        launch = launch.env(name, value);
+    }
+    launch
 }
 
 /// `cmd` inside `dir`, unless it is absolute or climbs out of it.
@@ -594,6 +662,41 @@ mod tests {
             assert_eq!(launch.program, dir.join("bin/both"));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_binary_installed_on_path_is_available_without_unpacking() {
+        let registry = Registry::parse(
+            r#"{ "version": "1", "agents": [{
+              "id": "shell", "name": "Shell", "version": "1", "description": "d",
+              "distribution": { "binary": {
+                "linux-x86_64": { "archive": "https://example.com/s.tar.gz", "cmd": "./bin/sh", "args": ["-c", "true"] }
+              } }
+            }] }"#,
+        )
+        .unwrap();
+        let shell = registry.get("shell").unwrap();
+        let both = Registry::parse(SAMPLE)
+            .unwrap()
+            .get("both")
+            .unwrap()
+            .clone();
+        if platform() == Some("linux-x86_64") {
+            let binary = shell.check(Method::Binary, None).await;
+            assert!(binary.ready, "{binary:?}");
+            let path = binary.path.unwrap();
+            assert!(path.ends_with("sh") && path.is_absolute(), "{path:?}");
+            let launch = shell.resolve(None).await.unwrap();
+            assert_eq!(launch.program, path);
+            assert_eq!(launch.args, ["-c", "true"]);
+            // Not unpacked, and nothing called `both` is installed.
+            let missing = both.check(Method::Binary, None).await;
+            assert!(!missing.ready);
+            assert_eq!(
+                missing.detail.as_deref(),
+                Some("Both is not unpacked, and `both` was not found")
+            );
+        }
     }
 
     #[test]
