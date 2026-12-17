@@ -38,6 +38,7 @@ struct Seen {
     cancels: usize,
     closes: usize,
     resumes: Vec<(String, String)>,
+    mcp_servers: Vec<Vec<wire::McpServer>>,
 }
 
 #[derive(Default)]
@@ -246,7 +247,8 @@ async fn scenario(fake: Arc<Fake>, cx: AgentCx, text: String) -> wire::StopReaso
 async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
     let (read, write) = tokio::io::split(stream);
     let state = Arc::new(Mutex::new(options("fast", "low")));
-    let (f1, f2, f3, f4, f5, f6, f7) = (
+    let (f1, f2, f3, f4, f5, f6, f7, new_session) = (
+        Arc::clone(&fake),
         Arc::clone(&fake),
         Arc::clone(&fake),
         Arc::clone(&fake),
@@ -287,7 +289,7 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
         )
         .on_receive_request(
             async move |request: wire::NewSessionRequest, responder, _cx| {
-                assert!(request.mcp_servers.is_empty());
+                new_session.seen.lock().unwrap().mcp_servers.push(request.mcp_servers);
                 let options = s1.lock().unwrap().clone();
                 responder.respond(
                     wire::NewSessionResponse::new(SESSION)
@@ -309,6 +311,7 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
                     request.session_id.0.to_string(),
                     request.cwd.display().to_string(),
                 ));
+                f1.seen.lock().unwrap().mcp_servers.push(request.mcp_servers);
                 let options = s2.lock().unwrap().clone();
                 responder.respond(
                     wire::ResumeSessionResponse::new()
@@ -417,6 +420,10 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
 }
 
 fn provider(fake: &Arc<Fake>) -> AcpProvider {
+    provider_with_mcp(fake, Vec::new())
+}
+
+fn provider_with_mcp(fake: &Arc<Fake>, mcp_servers: Vec<wire::McpServer>) -> AcpProvider {
     let fake = Arc::clone(fake);
     let connector = Connector::Memory(Arc::new(move || {
         let (client, agent) = tokio::io::duplex(64 * 1024);
@@ -426,6 +433,7 @@ fn provider(fake: &Arc<Fake>) -> AcpProvider {
     let mut config = AcpConfig::new("fake-acp", "Fake", Launch::new("fake-agent"));
     config.startup_timeout = Duration::from_secs(10);
     config.request_timeout = Duration::from_secs(10);
+    config.mcp_servers = mcp_servers;
     AcpProvider::with_connector(config, connector)
 }
 
@@ -1189,4 +1197,29 @@ done
     assert_eq!(report.auth_methods[0].id, "key");
     assert!(report.capabilities.unwrap().load_session);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn new_and_resumed_sessions_receive_the_configured_mcp_servers() {
+    let fake = Arc::new(Fake::default());
+    let servers = vec![wire::McpServer::Stdio(wire::McpServerStdio::new(
+        "tools",
+        "/bin/false",
+    ))];
+    let expected = serde_json::to_value(&servers).unwrap();
+    let provider = provider_with_mcp(&fake, servers);
+    let live = provider
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    live.close().await.unwrap();
+    let resumed = provider
+        .resume_session_in(SESSION, Path::new("/work"), session::Settings::default())
+        .await
+        .unwrap();
+    resumed.close().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&fake.seen.lock().unwrap().mcp_servers).unwrap(),
+        json!([expected, expected])
+    );
 }

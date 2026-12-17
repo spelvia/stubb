@@ -38,6 +38,8 @@ pub struct AcpConfig {
     pub startup_timeout: Duration,
     /// Deadline for other requests, such as changing a setting.
     pub request_timeout: Duration,
+    /// MCP servers supplied by the host when opening or restoring a session.
+    pub mcp_servers: Vec<wire::McpServer>,
     /// An `authMethods` id to `authenticate` with after `initialize`, for
     /// agents that require it. See [`Report::auth_methods`](super::Report::auth_methods).
     pub auth_method: Option<String>,
@@ -52,6 +54,7 @@ impl AcpConfig {
             environment: Environment::inherit(),
             startup_timeout: Duration::from_secs(120),
             request_timeout: Duration::from_secs(60),
+            mcp_servers: Vec::new(),
             auth_method: None,
         }
     }
@@ -367,13 +370,15 @@ impl AcpProvider {
         let (session_id, modes, options) = match resume {
             None => {
                 let request = wire::NewSessionRequest::new(cwd.to_path_buf())
-                    .additional_directories(directories);
+                    .additional_directories(directories)
+                    .mcp_servers(self.config.mcp_servers.clone());
                 let response = connection.request("session/new", request, timeout).await?;
                 (response.session_id, response.modes, response.config_options)
             }
             Some(id) if capabilities.session_capabilities.resume.is_some() => {
                 let request = wire::ResumeSessionRequest::new(id.to_owned(), cwd.to_path_buf())
-                    .additional_directories(directories);
+                    .additional_directories(directories)
+                    .mcp_servers(self.config.mcp_servers.clone());
                 let response = connection
                     .request("session/resume", request, timeout)
                     .await
@@ -386,7 +391,8 @@ impl AcpProvider {
             }
             Some(id) if capabilities.load_session => {
                 let request = wire::LoadSessionRequest::new(id.to_owned(), cwd.to_path_buf())
-                    .additional_directories(directories);
+                    .additional_directories(directories)
+                    .mcp_servers(self.config.mcp_servers.clone());
                 let response = connection
                     .request("session/load", request, timeout)
                     .await
