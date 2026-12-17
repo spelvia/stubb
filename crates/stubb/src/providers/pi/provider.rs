@@ -218,6 +218,36 @@ impl Pi {
         .await
     }
 
+    /// Resumes a known Pi session file in the supplied directory. The path
+    /// is interpreted by the launcher and need not be readable by Stubb.
+    pub async fn resume_session_file(
+        &self,
+        path: &Path,
+        cwd: PathBuf,
+        settings: session::Settings,
+    ) -> Result<Session> {
+        if settings.permissions.is_some() {
+            return Err(Error::Unsupported {
+                operation: "permission_configuration",
+            });
+        }
+        let summary = session::Summary {
+            id: String::new(),
+            provider: PROVIDER_ID.to_owned(),
+            title: None,
+            preview: String::new(),
+            cwd,
+            model: None,
+            effort: None,
+            status: session::Status::Idle,
+            created_at: now(),
+            updated_at: now(),
+            source: None,
+        };
+        self.open(Conversation::Resume { path }, summary, settings, true)
+            .await
+    }
+
     /// Forks a stored session into a new session file next to it, as Pi's
     /// own `/fork` and `/clone` do: the entries of the active branch up to
     /// the end of `fork.at_turn` (all of them for `None`), under a new
@@ -317,6 +347,17 @@ impl Pi {
                 return Err(error);
             }
         };
+        if summary.id.is_empty() {
+            let Some(id) = state["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+                process.close().await;
+                return Err(Error::Rpc {
+                    method: "get_state".to_owned(),
+                    code: 0,
+                    message: "Pi returned no session ID after opening the session file".to_owned(),
+                });
+            };
+            summary.id = id.to_owned();
+        }
         let model = state.get("model");
         process.set_context_window(
             model
@@ -557,6 +598,41 @@ impl Provider for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resumes_using_the_launchers_file_and_session_id() {
+        let cwd = std::env::temp_dir().join(format!("stubb-pi-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let executable = cwd.join("pi");
+        crate::process::write_executable(
+            &executable,
+            r#"#!/bin/sh
+[ "$3" = --session ] && [ "$4" = /host/session.jsonl ] || exit 1
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"fixture"}}\n' "$id"
+done
+"#,
+        );
+        let pi = Pi::new(PiConfig {
+            executable,
+            ..Default::default()
+        });
+        let live = pi
+            .resume_session_file(
+                Path::new("/host/session.jsonl"),
+                cwd.clone(),
+                session::Settings::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live.id(), "fixture");
+        assert_eq!(live.info().cwd, cwd);
+        assert!(live.info().restored);
+        live.close().await.unwrap();
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
 
     #[test]
     fn lists_thinking_levels_like_pi() {
