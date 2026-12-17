@@ -30,6 +30,10 @@ const SESSION_SOURCES: [&str; 4] = ["cli", "vscode", "exec", "appServer"];
 pub struct CodexConfig {
     /// The `codex` executable; a bare name is resolved through `PATH`.
     pub executable: PathBuf,
+    /// Arguments placed before the app-server subcommand.
+    pub args: Vec<String>,
+    /// Working directory of the app-server process.
+    pub cwd: Option<PathBuf>,
     /// Include models Codex hides from its default picker.
     pub include_hidden: bool,
     /// Deadline for starting the app-server and completing the handshake.
@@ -55,6 +59,8 @@ impl Default for CodexConfig {
     fn default() -> Self {
         Self {
             executable: PathBuf::from("codex"),
+            args: Vec::new(),
+            cwd: None,
             include_hidden: false,
             startup_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(30),
@@ -312,11 +318,7 @@ impl Codex {
         let timeout = self.config.startup_timeout;
         let connection = tokio::time::timeout(
             timeout,
-            AppServer::start(
-                &self.config.executable,
-                &self.config.environment,
-                self.config.request_timeout,
-            ),
+            AppServer::start(&self.config, self.config.request_timeout),
         )
         .await
         .map_err(|_| Error::Timeout(timeout))??;

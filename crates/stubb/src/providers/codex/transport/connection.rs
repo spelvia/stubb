@@ -3,7 +3,6 @@
 //! Codex thread id.
 
 use std::ops::Deref;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +13,6 @@ use tokio::task::JoinHandle;
 
 use super::rpc::{self, Handler};
 use super::types::{ClientInfo, InitializeCapabilities, InitializeParams, InitializeResponse};
-use crate::process::Environment;
 use crate::providers::codex::live::{Attachment, Router, tasks};
 use crate::providers::codex::{events, requests};
 use crate::{Result, session};
@@ -30,13 +28,15 @@ pub(in crate::providers::codex) struct AppServer {
 impl AppServer {
     /// Spawns `codex app-server` and completes the initialize handshake.
     pub(crate) async fn start(
-        executable: &Path,
-        environment: &Environment,
+        config: &super::super::CodexConfig,
         request_timeout: Duration,
     ) -> Result<Self> {
-        let mut command = Command::new(executable);
-        command.arg("app-server");
-        environment.apply(&mut command);
+        let mut command = Command::new(&config.executable);
+        command.args(&config.args).arg("app-server");
+        if let Some(cwd) = &config.cwd {
+            command.current_dir(cwd);
+        }
+        config.environment.apply(&mut command);
         let (metadata_tx, mut metadata_rx) = mpsc::channel::<String>(128);
         let routing = Arc::new(Router::new(metadata_tx));
         let rpc = Arc::new(rpc::Connection::spawn(

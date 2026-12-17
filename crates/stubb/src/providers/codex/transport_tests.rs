@@ -14,6 +14,10 @@ fn executable(folder: &Path) -> PathBuf {
     let path = folder.join("codex");
     let script = format!(
         r#"#!/bin/sh
+if [ "$1" = --fixture ]; then
+  pwd > '{launch_cwd}'
+  shift
+fi
 [ "$1" = app-server ] || exit 1
 echo $$ >> '{starts}'
 env > '{environment}'
@@ -59,6 +63,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
+        launch_cwd = folder.join("launch-cwd").display(),
         starts = folder.join("starts").display(),
         methods = folder.join("methods").display(),
         requests = folder.join("requests").display(),
@@ -660,5 +665,20 @@ async fn invokes_only_catalogued_skills_with_instructions_and_images() {
         ])
     );
     session.close().await.unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn app_server_lists_models_through_a_wrapper() {
+    let folder = folder();
+    let codex = Codex::new(CodexConfig {
+        executable: executable(&folder),
+        args: vec!["--fixture".into()],
+        cwd: Some(folder.clone()),
+        ..CodexConfig::default()
+    });
+    codex.catalog().await.unwrap();
+    codex.shutdown().await;
+    assert_eq!(lines(&folder, "launch-cwd"), [folder.display().to_string()]);
     std::fs::remove_dir_all(folder).unwrap();
 }
