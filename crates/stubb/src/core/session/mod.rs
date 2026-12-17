@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -66,6 +67,7 @@ impl Skill {
 pub struct Session {
     info: Info,
     driver: Arc<dyn Driver>,
+    turn_started: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -73,11 +75,32 @@ impl Session {
     /// [`Provider::start_session`](crate::Provider::start_session) and
     /// [`Provider::resume_session`](crate::Provider::resume_session).
     pub fn new(info: Info, driver: Arc<dyn Driver>) -> Self {
-        Self { info, driver }
+        Self {
+            info,
+            driver,
+            turn_started: Arc::new(AtomicBool::new(false)),
+        }
     }
 
+    /// The live identifier. Use [`Self::resume_id`] when saving a session for later.
     pub fn id(&self) -> &str {
         &self.info.summary.id
+    }
+
+    /// The identifier to save for a later [`crate::Provider::resume_session`] attempt.
+    ///
+    /// Stored sessions have one immediately. For new sessions, a driver that supports
+    /// resume must first accept a turn. Clones share this state. A receipt does not
+    /// guarantee a durable write, so callers must still handle [`crate::Error::SessionNotFound`].
+    pub fn resume_id(&self) -> Option<&str> {
+        (self.info.persisted
+            || (self.turn_started.load(Ordering::Relaxed) && self.driver.supports_resume()))
+        .then(|| self.id())
+    }
+
+    fn accepted(&self, receipt: turn::Receipt) -> turn::Receipt {
+        self.turn_started.store(true, Ordering::Relaxed);
+        receipt
     }
 
     /// Configuration reported when the session was started or resumed.
@@ -169,7 +192,7 @@ impl Session {
         name: &str,
         input: turn::Input,
     ) -> Result<turn::Receipt> {
-        self.driver.invoke_mcp_prompt(server, name, input).await
+        Ok(self.accepted(self.driver.invoke_mcp_prompt(server, name, input).await?))
     }
 
     /// Lists skills that can be explicitly invoked in this session.
@@ -179,13 +202,13 @@ impl Session {
 
     /// Starts a turn using the selected skill and the user's instructions and images.
     pub async fn invoke_skill(&self, id: &str, input: turn::Input) -> Result<turn::Receipt> {
-        self.driver.invoke_skill(id, input).await
+        Ok(self.accepted(self.driver.invoke_skill(id, input).await?))
     }
 
     /// Starts a turn with `input`. Subscribe first to receive all of its
     /// events; the receipt only confirms that the turn started.
     pub async fn send(&self, input: turn::Input) -> Result<turn::Receipt> {
-        self.driver.send(input).await
+        Ok(self.accepted(self.driver.send(input).await?))
     }
 
     /// Asks the provider to stop a running turn. The turn then completes with
@@ -340,8 +363,7 @@ pub struct Info {
     pub sandbox: Option<String>,
     /// Whether the session was restored from storage rather than created.
     pub restored: bool,
-    /// Whether the provider has written the session to storage. Codex only
-    /// does so after the first turn; until then the session lives in memory.
+    /// Whether the session was stored at open time. See [`Session::resume_id`] for live state.
     pub persisted: bool,
 }
 

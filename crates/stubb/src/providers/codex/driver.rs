@@ -161,6 +161,10 @@ impl CodexSession {
 }
 
 impl session::Driver for CodexSession {
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<session::Event> {
         self.attachment.subscribe()
     }

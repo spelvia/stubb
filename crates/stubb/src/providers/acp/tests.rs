@@ -42,6 +42,7 @@ struct Seen {
 
 #[derive(Default)]
 struct Fake {
+    ephemeral: bool,
     seen: Mutex<Seen>,
     cancelled: Notify,
 }
@@ -256,11 +257,12 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
         Arc::clone(&fake),
     );
     let (s1, s2, s3) = (Arc::clone(&state), Arc::clone(&state), Arc::clone(&state));
+    let restore = !fake.ephemeral;
     let _ = Agent
         .v1()
         .name("fake-agent")
         .on_receive_request(
-            async |request: wire::InitializeRequest, responder, _cx| {
+            async move |request: wire::InitializeRequest, responder, _cx| {
                 assert!(request.client_capabilities.fs.read_text_file);
                 assert!(!request.client_capabilities.terminal);
                 assert!(
@@ -275,9 +277,9 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
                         "agentInfo": { "name": "fake-agent", "title": "Fake", "version": "1.2.3" },
                         "authMethods": [ { "id": "login", "name": "Log in", "description": "Opens a browser" } ],
                         "agentCapabilities": {
-                            "loadSession": true,
+                            "loadSession": restore,
                             "promptCapabilities": { "image": true },
-                            "sessionCapabilities": { "resume": {}, "close": {}, "list": {} }
+                            "sessionCapabilities": { "resume": restore.then(|| json!({})), "close": {}, "list": {} }
                         }
                     }))
                     .unwrap(),
@@ -563,6 +565,23 @@ async fn a_new_session_applies_model_and_effort() {
             ..
         })
     ));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_without_load_or_resume_never_offers_a_resume_id() {
+    let fake = Arc::new(Fake {
+        ephemeral: true,
+        ..Fake::default()
+    });
+    let session = provider(&fake)
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    let mut events = session.subscribe();
+    session.send(turn::Input::text("hello")).await.unwrap();
+    turn_events(&mut events).await;
+    assert_eq!(session.resume_id(), None);
     session.close().await.unwrap();
 }
 
@@ -1032,6 +1051,7 @@ async fn instructions_lead_only_the_first_prompt_of_a_new_session() {
         .resume_session_in(SESSION, Path::new("/work/project"), settings)
         .await
         .unwrap();
+    assert_eq!(resumed.resume_id(), Some(SESSION));
     let mut events = resumed.subscribe();
     resumed.send(turn::Input::text("hello")).await.unwrap();
     turn_events(&mut events).await;

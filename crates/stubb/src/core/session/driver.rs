@@ -15,6 +15,11 @@ use crate::{BoxFuture, Error, Result, observation, request, turn};
 /// [`Event::Status`] `Idle` once the turn is over. Every item event names
 /// that turn.
 pub trait Driver: Send + Sync {
+    /// Whether a new session can be resumed by ID after a turn is accepted.
+    fn supports_resume(&self) -> bool {
+        false
+    }
+
     /// A receiver for events emitted from now on.
     fn subscribe(&self) -> broadcast::Receiver<Event>;
     /// Attributed stream. The default explicitly reports unavailable support.

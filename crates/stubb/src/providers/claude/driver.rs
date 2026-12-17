@@ -14,6 +14,10 @@ pub(super) struct ClaudeSession {
 }
 
 impl session::Driver for ClaudeSession {
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
     fn set_permissions(
         &self,
         configuration: crate::permission::Configuration,

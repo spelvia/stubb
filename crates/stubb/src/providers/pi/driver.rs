@@ -13,6 +13,10 @@ pub(super) struct PiSession {
 }
 
 impl session::Driver for PiSession {
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<session::Event> {
         self.process.subscribe()
     }
