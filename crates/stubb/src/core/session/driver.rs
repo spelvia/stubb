@@ -117,6 +117,12 @@ pub trait Driver: Send + Sync {
     /// Starts a turn; returns once the agent accepted it. The receipt's turn
     /// id is the one the turn's events carry and the one it is stored under.
     fn send(&self, input: turn::Input) -> BoxFuture<'_, Result<turn::Receipt>>;
+
+    /// Adds input to the currently running turn.
+    fn steer<'a>(&'a self, _turn_id: &'a str, _input: turn::Input) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unsupported { operation: "steer" }) })
+    }
+
     /// Asks the agent to stop a running turn, which then ends with
     /// [`turn::Status::Interrupted`].
     fn interrupt<'a>(&'a self, turn_id: &'a str) -> BoxFuture<'a, Result<()>>;

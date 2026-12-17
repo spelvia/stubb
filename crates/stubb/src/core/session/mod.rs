@@ -188,6 +188,11 @@ impl Session {
         self.driver.send(input).await
     }
 
+    /// Adds input to the currently running turn.
+    pub async fn steer(&self, turn_id: &str, input: turn::Input) -> Result<()> {
+        self.driver.steer(turn_id, input).await
+    }
+
     /// Asks the provider to stop a running turn. The turn then completes with
     /// status [`turn::Status::Interrupted`].
     pub async fn interrupt(&self, turn_id: &str) -> Result<()> {

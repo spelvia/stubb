@@ -195,6 +195,17 @@ impl session::Driver for ClaudeSession {
         })
     }
 
+    fn steer<'a>(&'a self, _turn_id: &'a str, input: turn::Input) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if !self.process.is_alive() {
+                return Err(Error::ProcessExited {
+                    stderr: "the Claude Code process for this session has exited".to_owned(),
+                });
+            }
+            self.process.steer_user(&self.session_id, &input).await
+        })
+    }
+
     fn interrupt<'a>(&'a self, turn_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.process
