@@ -29,6 +29,10 @@ const DEFAULT_TURN_PAGE: usize = 20;
 pub struct ClaudeConfig {
     /// The `claude` executable; a bare name is resolved through `PATH`.
     pub executable: PathBuf,
+    /// Arguments placed before the provider-owned CLI options.
+    pub args: Vec<String>,
+    /// Overrides the local process directory when a wrapper sets the actual agent directory.
+    pub process_cwd: Option<PathBuf>,
     /// Claude Code's configuration directory, where sessions are stored.
     /// Defaults to `$CLAUDE_CONFIG_DIR`, then `~/.claude`.
     pub config_dir: Option<PathBuf>,
@@ -52,6 +56,8 @@ impl Default for ClaudeConfig {
     fn default() -> Self {
         Self {
             executable: PathBuf::from("claude"),
+            args: Vec::new(),
+            process_cwd: None,
             config_dir: None,
             startup_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(30),
@@ -103,9 +109,10 @@ impl Claude {
         let cwd = std::env::temp_dir();
         let process = ClaudeProcess::spawn(&Launch {
             executable: &self.config.executable,
+            args: &self.config.args,
             config_dir: self.config.config_dir.as_deref(),
             environment: &self.config.environment,
-            cwd: &cwd,
+            cwd: self.config.process_cwd.as_deref().unwrap_or(&cwd),
             conversation: Conversation::None,
             model: None,
             effort: None,
@@ -141,9 +148,10 @@ impl Claude {
         let cwd = std::env::temp_dir();
         let process = ClaudeProcess::spawn(&Launch {
             executable: &self.config.executable,
+            args: &self.config.args,
             config_dir: self.config.config_dir.as_deref(),
             environment: &self.config.environment,
-            cwd: &cwd,
+            cwd: self.config.process_cwd.as_deref().unwrap_or(&cwd),
             conversation: Conversation::None,
             model: None,
             effort: None,
@@ -347,9 +355,10 @@ impl Claude {
         };
         let launch = |thinking_display| Launch {
             executable: &self.config.executable,
+            args: &self.config.args,
             config_dir: self.config.config_dir.as_deref(),
             environment: &self.config.environment,
-            cwd: &summary.cwd,
+            cwd: self.config.process_cwd.as_deref().unwrap_or(&summary.cwd),
             conversation,
             model: settings.model.as_deref(),
             effort: settings.effort.as_deref(),
