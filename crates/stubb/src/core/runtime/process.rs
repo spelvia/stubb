@@ -37,6 +37,7 @@ pub struct Environment {
     /// The host variables passed; `None` passes them all.
     pass: Option<Vec<String>>,
     set: Vec<(OsString, OsString)>,
+    remove: Vec<OsString>,
 }
 
 impl Environment {
@@ -57,6 +58,7 @@ impl Environment {
         Self {
             pass: Some(names.into_iter().map(Into::into).collect()),
             set: Vec::new(),
+            remove: Vec::new(),
         }
     }
 
@@ -65,7 +67,19 @@ impl Environment {
     pub fn set(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         let name = name.into();
         self.set.retain(|(set, _)| *set != name);
+        self.remove.retain(|removed| *removed != name);
         self.set.push((name, value.into()));
+        self
+    }
+
+    /// Removes an inherited or explicitly set variable.
+    #[must_use]
+    pub fn remove(mut self, name: impl Into<OsString>) -> Self {
+        let name = name.into();
+        self.set.retain(|(set, _)| *set != name);
+        if !self.remove.contains(&name) {
+            self.remove.push(name);
+        }
         self
     }
 
@@ -76,12 +90,13 @@ impl Environment {
 
     /// Whether the host variable `name` is passed.
     pub fn passes(&self, name: &str) -> bool {
-        self.pass.as_ref().is_none_or(|pass| {
-            pass.iter().any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => name.starts_with(prefix),
-                None => pattern == name,
+        !self.remove.iter().any(|removed| removed == name)
+            && self.pass.as_ref().is_none_or(|pass| {
+                pass.iter().any(|pattern| match pattern.strip_suffix('*') {
+                    Some(prefix) => name.starts_with(prefix),
+                    None => pattern == name,
+                })
             })
-        })
     }
 
     /// Gives `command` this environment, from the host's.
@@ -102,6 +117,9 @@ impl Environment {
                     command.env(name, value);
                 }
             }
+        }
+        for name in &self.remove {
+            command.env_remove(name);
         }
         for (name, value) in &self.set {
             command.env(name, value);
@@ -308,5 +326,36 @@ mod environment_tests {
         assert_eq!(environment.value("PATH"), None);
         assert!(environment.passes("HOME"));
         assert!(!environment.passes("HOMEDIR"));
+    }
+}
+
+#[cfg(test)]
+mod environment_removal_tests {
+    use super::*;
+
+    #[test]
+    fn removal_overrides_inheritance_and_an_explicit_value() {
+        let environment = Environment::inherit()
+            .set("STUBB_REMOVE_ME", "value")
+            .remove("STUBB_REMOVE_ME");
+        assert!(!environment.passes("STUBB_REMOVE_ME"));
+        let mut command = Command::new("unused");
+        environment.apply(&mut command);
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| { name == "STUBB_REMOVE_ME" && value.is_none() })
+        );
+        let environment = environment.set("STUBB_REMOVE_ME", "replacement");
+        environment.apply(&mut command);
+        assert!(command.as_std().get_envs().any(|(name, value)| {
+            name == "STUBB_REMOVE_ME" && value == Some(std::ffi::OsStr::new("replacement"))
+        }));
+        assert!(
+            !Environment::only(["STUBB_*"])
+                .remove("STUBB_REMOVE_ME")
+                .passes("STUBB_REMOVE_ME")
+        );
     }
 }
