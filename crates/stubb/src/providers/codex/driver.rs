@@ -295,6 +295,41 @@ impl session::Driver for CodexSession {
         })
     }
 
+    fn side_question<'a>(
+        &'a self,
+        turn_id: Option<&'a str>,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let Some(turn_id) = turn_id else {
+                return Ok(None);
+            };
+
+            let response: Value = self
+                .connection
+                .request(
+                    "thread/sample",
+                    &serde_json::json!({
+                        "threadId": self.thread_id,
+                        "expectedTurnId": turn_id,
+                        "allowInProgressTurn": true,
+                        "prompt": prompt,
+                        "effort": "low",
+                        "disableMcp": true,
+                    }),
+                    self.request_timeout,
+                )
+                .await?;
+            Ok(response["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| {
+                    !text.is_empty() && response["sourceTurnId"].as_str() == Some(turn_id)
+                })
+                .map(str::to_owned))
+        })
+    }
+
     fn interrupt<'a>(&'a self, turn_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.connection

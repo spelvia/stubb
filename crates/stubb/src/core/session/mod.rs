@@ -188,6 +188,19 @@ impl Session {
         self.driver.send(input).await
     }
 
+    /// Asks a brief side question against a live session without interrupting
+    /// an active turn or advancing the conversation.
+    ///
+    /// Codex requires a turn id and returns `Ok(None)` without one. Claude
+    /// uses the live session context and ignores the turn id.
+    pub async fn side_question(
+        &self,
+        turn_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<Option<String>> {
+        self.driver.side_question(turn_id, prompt).await
+    }
+
     /// Asks the provider to stop a running turn. The turn then completes with
     /// status [`turn::Status::Interrupted`].
     pub async fn interrupt(&self, turn_id: &str) -> Result<()> {

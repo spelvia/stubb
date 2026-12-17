@@ -40,6 +40,13 @@ while IFS= read -r line; do
           printf '%s\n' '{{"method":"serverRequest/resolved","params":{{"threadId":"thread-1","requestId":901}}}}'
           ;;
       esac ;;
+    thread/sample)
+      case "$line" in
+        *'"prompt":"empty"'*) printf '{{"id":%s,"result":{{"sourceTurnId":"turn-1","text":"  "}}}}\n' "$id" ;;
+        *'"prompt":"null"'*) printf '{{"id":%s,"result":{{"sourceTurnId":"turn-1","text":null}}}}\n' "$id" ;;
+        *'"prompt":"stale"'*) printf '{{"id":%s,"result":{{"sourceTurnId":"old-turn","text":"Stale"}}}}\n' "$id" ;;
+        *) printf '{{"id":%s,"result":{{"sourceTurnId":"turn-1","text":"  Yes.  "}}}}\n' "$id" ;;
+      esac ;;
     thread/backgroundTerminals/list) printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id" ;;
     thread/fork)
       case "$line" in
@@ -105,6 +112,59 @@ async fn eventually(done: impl Fn() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     done()
+}
+
+#[tokio::test]
+async fn side_question_samples_the_active_turn_and_filters_replies() {
+    let folder = folder();
+    let codex = provider(&folder, None);
+    let live = codex
+        .start_session(session::Spec {
+            cwd: "/tmp".into(),
+            settings: session::Settings::default(),
+        })
+        .await
+        .unwrap();
+    let turn = live
+        .send(crate::turn::Input::text("Continue"))
+        .await
+        .unwrap();
+
+    assert_eq!(live.side_question(None, "no turn").await.unwrap(), None);
+    let cases = [
+        ("Is it ready?", Some("Yes.")),
+        ("empty", None),
+        ("null", None),
+        ("stale", None),
+    ];
+    for (prompt, expected) in cases {
+        let answer = live
+            .side_question(Some(&turn.turn_id), prompt)
+            .await
+            .unwrap();
+        assert_eq!(answer.as_deref(), expected);
+    }
+    live.close().await.unwrap();
+    codex.shutdown().await;
+
+    let params: Vec<_> = lines(&folder, "requests")
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|request| request["method"] == "thread/sample")
+        .map(|request| request["params"].clone())
+        .collect();
+    std::fs::remove_dir_all(folder).unwrap();
+    let expected = cases.map(|(prompt, _)| {
+        serde_json::json!({
+            "threadId": "thread-1",
+            "expectedTurnId": "turn-1",
+            "allowInProgressTurn": true,
+            "prompt": prompt,
+            "effort": "low",
+            "disableMcp": true,
+        })
+    });
+    assert_eq!(params, expected);
 }
 
 #[tokio::test]

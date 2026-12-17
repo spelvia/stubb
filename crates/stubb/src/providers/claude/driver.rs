@@ -195,6 +195,36 @@ impl session::Driver for ClaudeSession {
         })
     }
 
+    fn side_question<'a>(
+        &'a self,
+        _turn_id: Option<&'a str>,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            if !self.process.supports_side_question() {
+                return Err(Error::Unsupported {
+                    operation: "side_question",
+                });
+            }
+
+            let response = self
+                .process
+                .control(
+                    json!({ "subtype": "side_question", "question": prompt, "history": [] }),
+                    self.request_timeout,
+                )
+                .await?;
+            if response["synthetic"].as_bool() == Some(true) {
+                return Ok(None);
+            }
+            Ok(response["response"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned))
+        })
+    }
+
     fn interrupt<'a>(&'a self, turn_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.process

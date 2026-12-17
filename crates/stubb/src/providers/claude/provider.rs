@@ -405,6 +405,7 @@ impl Claude {
             summary,
         };
         process.initialize_commands(&init);
+        process.initialize_capabilities(&init);
         process.configure_observation(&info);
         if let Some((stored, tasks)) = bootstrap {
             process.restore_observation(stored, tasks);
@@ -702,6 +703,68 @@ impl Provider for Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn side_question_sends_control_requests_and_filters_replies() {
+        let folder =
+            std::env::temp_dir().join(format!("stubb-side-question-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let executable = folder.join("claude");
+        crate::process::write_executable(
+            &executable,
+            r#"#!/bin/sh
+IFS= read -r line || exit 1
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"stubb_0","response":{"capabilities":["side_question_message_v1"]}}}'
+id=1
+for reply in '{"response":"  Yes.  ","synthetic":false}' '{"response":"Fallback","synthetic":true}' '{"response":"  "}'
+do
+    IFS= read -r line || exit 1
+    printf '%s\n' "$line" >> requests
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"stubb_%s","response":%s}}\n' "$id" "$reply"
+    id=$((id + 1))
+done
+IFS= read -r line
+"#,
+        );
+        let claude = Claude::new(ClaudeConfig {
+            executable,
+            ..ClaudeConfig::default()
+        });
+        let live = claude
+            .start_session(session::Spec {
+                cwd: folder.clone(),
+                settings: session::Settings::default(),
+            })
+            .await
+            .unwrap();
+
+        let prompt = "Is it ready?";
+        for expected in [Some("Yes."), None, None] {
+            assert_eq!(
+                live.side_question(None, prompt).await.unwrap().as_deref(),
+                expected
+            );
+        }
+        live.close().await.unwrap();
+
+        let requests: Vec<Value> = std::fs::read_to_string(folder.join("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        std::fs::remove_dir_all(folder).unwrap();
+        let expected = (1..=3)
+            .map(|id| {
+                json!({
+                    "type": "control_request",
+                    "request_id": format!("stubb_{id}"),
+                    "request": { "subtype": "side_question", "question": prompt, "history": [] },
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(requests, expected);
+    }
 
     /// As Claude Code 2.1.330 lists its models.
     #[test]

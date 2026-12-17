@@ -78,6 +78,7 @@ pub(super) struct ClaudeProcess {
 
 struct Shared {
     commands: Mutex<Option<Vec<Value>>>,
+    capabilities: Mutex<Vec<String>>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>,
     next_id: AtomicU64,
@@ -120,6 +121,25 @@ impl ClaudeProcess {
                 .expect("commands lock")
                 .get_or_insert_with(|| commands.clone());
         }
+    }
+
+    pub(super) fn initialize_capabilities(&self, init: &Value) {
+        *self.shared.capabilities.lock().expect("capabilities lock") = init["capabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+
+    pub(super) fn supports_side_question(&self) -> bool {
+        self.shared
+            .capabilities
+            .lock()
+            .expect("capabilities lock")
+            .iter()
+            .any(|capability| capability == "side_question_message_v1")
     }
 
     pub(super) fn spawn(launch: &Launch<'_>) -> Result<Self> {
@@ -190,6 +210,7 @@ impl ClaudeProcess {
 
         let shared = Arc::new(Shared {
             commands: Mutex::new(None),
+            capabilities: Mutex::new(Vec::new()),
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
