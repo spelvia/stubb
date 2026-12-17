@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use super::provider::{read_catalog, validate_model_controls};
 use super::{
     Permissions, live,
     transport::{
@@ -26,6 +27,17 @@ pub(super) struct CodexSession {
     pub(super) overrides: std::sync::Mutex<Option<Permissions>>,
     /// Sent with every turn; see [`super::CodexConfig::reasoning_summary`].
     pub(super) reasoning_summary: Option<String>,
+    pub(super) model_settings: tokio::sync::Mutex<ModelOverrides>,
+    pub(super) initial_model: String,
+    pub(super) catalog: Arc<std::sync::Mutex<Option<crate::Catalog>>>,
+    pub(super) include_hidden: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ModelOverrides {
+    model: Option<String>,
+    effort: Option<String>,
+    service_tier: Option<Option<String>>,
 }
 
 impl CodexSession {
@@ -71,6 +83,7 @@ impl CodexSession {
         skill: Option<&session::Skill>,
     ) -> Result<turn::Receipt> {
         let overrides = self.overrides.lock().expect("overrides lock").take();
+        let model = self.model_settings.lock().await.clone();
         let response: types::TurnStartResponse = self
             .connection
             .request(
@@ -79,6 +92,9 @@ impl CodexSession {
                     approval_policy: overrides.as_ref().and_then(|p| p.approval_policy.clone()),
                     sandbox_policy: overrides.as_ref().and_then(Permissions::turn_sandbox),
                     summary: self.reasoning_summary.as_deref(),
+                    model: model.model,
+                    effort: model.effort,
+                    service_tier: model.service_tier,
                     thread_id: &self.thread_id,
                     input: input
                         .images
@@ -240,6 +256,72 @@ impl session::Driver for CodexSession {
                     reason: "skill unavailable in this session".into(),
                 })?;
             self.start_turn(input, Some(&skill)).await
+        })
+    }
+
+    fn set_model_settings(&self, settings: session::ModelSettings) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if settings.model.is_none() && settings.effort.is_none() && settings.fast_mode.is_none()
+            {
+                return Ok(());
+            }
+            let mut selected = self.model_settings.lock().await;
+            let model_id = settings
+                .model
+                .as_ref()
+                .or(selected.model.as_ref())
+                .unwrap_or(&self.initial_model);
+            let cached = self.catalog.lock().expect("catalog lock").clone();
+            let catalog = match cached {
+                Some(catalog) => catalog,
+                None => {
+                    let catalog =
+                        read_catalog(&self.connection, self.include_hidden, self.request_timeout)
+                            .await?;
+                    *self.catalog.lock().expect("catalog lock") = Some(catalog.clone());
+                    catalog
+                }
+            };
+            let model = catalog
+                .models
+                .iter()
+                .find(|model| &model.id == model_id)
+                .ok_or_else(|| Error::InvalidSetting {
+                    setting: "model",
+                    value: model_id.clone(),
+                    reason: "not in Codex's model list".to_owned(),
+                })?;
+            let changing_model = settings
+                .model
+                .as_ref()
+                .is_some_and(|id| selected.model.as_ref().unwrap_or(&self.initial_model) != id);
+            let effort = settings.effort.or_else(|| {
+                changing_model
+                    .then(|| model.default_effort.clone())
+                    .flatten()
+            });
+            let fast = settings.fast_mode.or_else(|| {
+                changing_model.then_some({
+                    matches!(
+                        model.fast_mode,
+                        crate::catalog::FastMode::Available {
+                            default_on: true,
+                            ..
+                        }
+                    )
+                })
+            });
+            let tier = validate_model_controls(Some(model), effort.as_deref(), fast)?;
+            if let Some(model) = settings.model {
+                selected.model = Some(model);
+            }
+            if changing_model || effort.is_some() {
+                selected.effort = effort;
+            }
+            if tier.is_some() {
+                selected.service_tier = tier;
+            }
+            Ok(())
         })
     }
 

@@ -1190,3 +1190,28 @@ done
     assert!(report.capabilities.unwrap().load_session);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn model_controls_are_available_on_the_open_session() {
+    let fake = Arc::new(Fake::default());
+    let provider = provider(&fake);
+    let live = provider
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    live.set_model_settings(session::ModelSettings {
+        model: Some("smart".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fake.seen.lock().unwrap().config,
+        [
+            ("model".into(), "smart".into()),
+            ("thinking".into(), "high".into()),
+        ]
+    );
+    live.close().await.unwrap();
+}

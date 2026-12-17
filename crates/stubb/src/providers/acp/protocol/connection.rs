@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use super::events::{self, Turn};
 use crate::process::Environment;
-use crate::providers::acp::Launch;
+use crate::providers::acp::{Launch, config};
 use crate::request::{self, Decision};
 use crate::session::{self, CloseReason};
 use crate::turn;
@@ -61,6 +61,54 @@ pub(in crate::providers::acp) struct Connection {
 }
 
 impl Connection {
+    pub(in crate::providers::acp) async fn apply_model_settings(
+        &self,
+        session_id: &wire::SessionId,
+        model: Option<&str>,
+        effort: Option<&str>,
+        timeout: Duration,
+    ) -> Result<()> {
+        let wanted = [
+            ("model", model, wire::SessionConfigOptionCategory::Model),
+            (
+                "effort",
+                effort,
+                wire::SessionConfigOptionCategory::ThoughtLevel,
+            ),
+        ];
+        for (setting, value, category) in wanted {
+            let Some(value) = value else { continue };
+            let options = self.state.config_options();
+            let invalid = |reason: &str| Error::InvalidSetting {
+                setting,
+                value: value.to_owned(),
+                reason: reason.to_owned(),
+            };
+            let Some((option, current, choices)) = config::select(&options, &category) else {
+                if setting == "model" && value == config::DEFAULT_MODEL {
+                    continue;
+                }
+                return Err(invalid("the agent offers no choice"));
+            };
+            if !choices.iter().any(|choice| choice.value == value) {
+                return Err(invalid("the agent does not offer this value"));
+            }
+            if current == value {
+                continue;
+            }
+            let request = wire::SetSessionConfigOptionRequest::new(
+                session_id.clone(),
+                option.id.clone(),
+                wire::SessionConfigValueId::new(value.to_owned()),
+            );
+            let response = self
+                .request("session/set_config_option", request, timeout)
+                .await?;
+            self.state.set_config(None, Some(response.config_options));
+        }
+        Ok(())
+    }
+
     /// Starts the agent in `cwd` and completes `initialize`.
     pub(in crate::providers::acp) async fn open(
         connector: &Connector,
@@ -127,7 +175,8 @@ impl Connection {
             )
             .session(
                 wire::ClientSessionCapabilities::new()
-                    .compaction(wire::CompactionCapabilities::new()),
+                    .compaction(wire::CompactionCapabilities::new())
+                    .config_options(wire::SessionConfigOptionsCapabilities::new()),
             );
         let request =
             wire::InitializeRequest::new(agent_client_protocol::schema::ProtocolVersion::V1)

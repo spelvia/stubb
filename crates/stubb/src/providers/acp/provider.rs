@@ -411,7 +411,14 @@ impl AcpProvider {
             settings.forward_requests,
         );
         state.set_config(modes, options);
-        self.apply(connection, &session_id, settings).await?;
+        connection
+            .apply_model_settings(
+                &session_id,
+                settings.model.as_deref(),
+                settings.effort.as_deref(),
+                self.config.request_timeout,
+            )
+            .await?;
 
         let options = state.config_options();
         let model = config::current(&options, &wire::SessionConfigOptionCategory::Model)
@@ -465,65 +472,6 @@ impl AcpProvider {
             ),
         };
         Ok(Session::new(info, Arc::new(driver)))
-    }
-
-    /// Applies the requested model and effort through the session's
-    /// configuration options.
-    async fn apply(
-        &self,
-        connection: &Connection,
-        session_id: &wire::SessionId,
-        settings: &session::Settings,
-    ) -> Result<()> {
-        let wanted = [
-            (
-                "model",
-                &settings.model,
-                wire::SessionConfigOptionCategory::Model,
-            ),
-            (
-                "effort",
-                &settings.effort,
-                wire::SessionConfigOptionCategory::ThoughtLevel,
-            ),
-        ];
-        for (setting, value, category) in wanted {
-            let Some(value) = value else { continue };
-            let options = connection.state.config_options();
-            let invalid = |reason: &str| Error::InvalidSetting {
-                setting,
-                value: value.clone(),
-                reason: reason.to_owned(),
-            };
-            let Some((option, current, choices)) = config::select(&options, &category) else {
-                if setting == "model" && value == config::DEFAULT_MODEL {
-                    continue;
-                }
-                return Err(invalid("the agent offers no choice"));
-            };
-            if !choices.iter().any(|choice| choice.value == *value) {
-                return Err(invalid("the agent does not offer this value"));
-            }
-            if current == *value {
-                continue;
-            }
-            let request = wire::SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                option.id.clone(),
-                wire::SessionConfigValueId::new(value.clone()),
-            );
-            let response = connection
-                .request(
-                    "session/set_config_option",
-                    request,
-                    self.config.request_timeout,
-                )
-                .await?;
-            connection
-                .state
-                .set_config(None, Some(response.config_options));
-        }
-        Ok(())
     }
 }
 

@@ -159,6 +159,13 @@ pub trait Driver: Send + Sync {
             })
         })
     }
+    fn set_model_settings(&self, _settings: super::ModelSettings) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "set_model_settings",
+            })
+        })
+    }
     /// Detaches from the session, announcing [`Event::Closed`] with
     /// [`super::CloseReason::Client`] if it was still live.
     fn close(&self) -> BoxFuture<'_, Result<()>>;

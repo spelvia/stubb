@@ -5,16 +5,43 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use super::process::PiProcess;
+use super::provider::apply_model_settings;
 use crate::{BoxFuture, Error, Result, session, turn};
 
 pub(super) struct PiSession {
     pub(super) process: Arc<PiProcess>,
     pub(super) request_timeout: Duration,
+    pub(super) model_changes: tokio::sync::Mutex<()>,
 }
 
 impl session::Driver for PiSession {
     fn subscribe(&self) -> broadcast::Receiver<session::Event> {
         self.process.subscribe()
+    }
+
+    fn set_model_settings(&self, settings: session::ModelSettings) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if settings.fast_mode == Some(true) {
+                return Err(Error::Unsupported {
+                    operation: "fast_mode",
+                });
+            }
+            if settings.model.is_none() && settings.effort.is_none() {
+                return Ok(());
+            }
+            let _changing = self.model_changes.lock().await;
+            let state = apply_model_settings(
+                &self.process,
+                settings.model.as_deref(),
+                settings.effort.as_deref(),
+                self.request_timeout,
+                self.request_timeout,
+            )
+            .await?;
+            self.process
+                .set_context_window(state["model"]["contextWindow"].as_i64());
+            Ok(())
+        })
     }
 
     fn skills(&self) -> BoxFuture<'_, Result<Vec<session::Skill>>> {
@@ -71,6 +98,7 @@ impl session::Driver for PiSession {
                     "mimeType": image.mime_type,
                 }));
             }
+            let _changing = self.model_changes.lock().await;
             let turn_id = self
                 .process
                 .send_user(&input.text, images, self.request_timeout)

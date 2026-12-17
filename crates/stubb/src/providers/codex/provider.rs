@@ -73,7 +73,7 @@ pub struct Codex {
     /// checks still counts as use.
     uses: Arc<AtomicU64>,
     /// Last catalog, used to validate settings and resolve fast-mode tiers.
-    catalog: Mutex<Option<Catalog>>,
+    catalog: Arc<Mutex<Option<Catalog>>>,
 }
 
 impl Codex {
@@ -82,7 +82,7 @@ impl Codex {
             config,
             connection: Arc::new(tokio::sync::Mutex::new(None)),
             uses: Arc::new(AtomicU64::new(0)),
-            catalog: Mutex::new(None),
+            catalog: Arc::default(),
         }
     }
 
@@ -101,27 +101,12 @@ impl Codex {
 
     pub async fn catalog(&self) -> Result<Catalog> {
         let connection = self.connection().await?;
-        let mut models = Vec::new();
-        let mut cursor = None;
-        for _ in 0..MAX_PAGES {
-            let page: ModelListResponse = connection
-                .request(
-                    "model/list",
-                    &ModelListParams {
-                        cursor: cursor.take(),
-                        limit: Some(PAGE_LIMIT),
-                        include_hidden: Some(self.config.include_hidden),
-                    },
-                    self.config.request_timeout,
-                )
-                .await?;
-            models.extend(page.data);
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        let catalog = build_catalog(connection.user_agent().map(str::to_owned), models);
+        let catalog = read_catalog(
+            &connection,
+            self.config.include_hidden,
+            self.config.request_timeout,
+        )
+        .await?;
         *self.catalog.lock().expect("catalog lock") = Some(catalog.clone());
         Ok(catalog)
     }
@@ -404,30 +389,11 @@ impl Codex {
             None
         };
 
-        if let (Some(effort), Some(model)) = (&settings.effort, &model)
-            && !model.efforts.iter().any(|option| &option.id == effort)
-        {
-            return Err(Error::InvalidSetting {
-                setting: "effort",
-                value: effort.clone(),
-                reason: format!("{} does not support it", model.id),
-            });
-        }
-
-        let service_tier = match settings.fast_mode {
-            None => None,
-            Some(false) => Some(None),
-            Some(true) => match model.as_ref().map(|model| &model.fast_mode) {
-                Some(FastMode::Available { tier_id, .. }) => Some(Some(tier_id.clone())),
-                _ => {
-                    return Err(Error::InvalidSetting {
-                        setting: "fast_mode",
-                        value: "true".to_owned(),
-                        reason: "the model has no fast tier".to_owned(),
-                    });
-                }
-            },
-        };
+        let service_tier = validate_model_controls(
+            model.as_ref(),
+            settings.effort.as_deref(),
+            settings.fast_mode,
+        )?;
 
         let mut config = HashMap::new();
         if let Some(effort) = &settings.effort {
@@ -511,6 +477,10 @@ impl Codex {
             request_timeout: self.config.request_timeout,
             overrides: std::sync::Mutex::new(None),
             reasoning_summary: self.config.reasoning_summary.clone(),
+            model_settings: Default::default(),
+            initial_model: info.model.clone(),
+            catalog: Arc::clone(&self.catalog),
+            include_hidden: self.config.include_hidden,
         };
         Session::new(info, Arc::new(driver))
     }
@@ -563,6 +533,68 @@ fn close_when_idle(
             }
         }
     });
+}
+
+pub(super) async fn read_catalog(
+    connection: &AppServer,
+    include_hidden: bool,
+    timeout: Duration,
+) -> Result<Catalog> {
+    let mut models = Vec::new();
+    let mut cursor = None;
+    for _ in 0..MAX_PAGES {
+        let page: ModelListResponse = connection
+            .request(
+                "model/list",
+                &ModelListParams {
+                    cursor: cursor.take(),
+                    limit: Some(PAGE_LIMIT),
+                    include_hidden: Some(include_hidden),
+                },
+                timeout,
+            )
+            .await?;
+        models.extend(page.data);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(build_catalog(
+        connection.user_agent().map(str::to_owned),
+        models,
+    ))
+}
+
+pub(super) fn validate_model_controls(
+    model: Option<&catalog::Model>,
+    effort: Option<&str>,
+    fast_mode: Option<bool>,
+) -> Result<Option<Option<String>>> {
+    if let (Some(effort), Some(model)) = (effort, model)
+        && !model.efforts.iter().any(|option| option.id == effort)
+    {
+        return Err(Error::InvalidSetting {
+            setting: "effort",
+            value: effort.to_owned(),
+            reason: format!("{} does not support it", model.id),
+        });
+    }
+
+    Ok(match fast_mode {
+        None => None,
+        Some(false) => Some(None),
+        Some(true) => match model.map(|model| &model.fast_mode) {
+            Some(FastMode::Available { tier_id, .. }) => Some(Some(tier_id.clone())),
+            _ => {
+                return Err(Error::InvalidSetting {
+                    setting: "fast_mode",
+                    value: "true".to_owned(),
+                    reason: "the model has no fast tier".to_owned(),
+                });
+            }
+        },
+    })
 }
 
 impl Provider for Codex {

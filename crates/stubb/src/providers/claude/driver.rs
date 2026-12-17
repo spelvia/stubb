@@ -37,6 +37,35 @@ impl session::Driver for ClaudeSession {
         })
     }
 
+    fn set_model_settings(&self, settings: session::ModelSettings) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if let Some(model) = settings.model {
+                self.process
+                    .control(
+                        json!({"subtype": "set_model", "model": model}),
+                        self.request_timeout,
+                    )
+                    .await?;
+            }
+            if settings.effort.is_some() || settings.fast_mode.is_some() {
+                let mut applied = serde_json::Map::new();
+                if let Some(effort) = settings.effort {
+                    applied.insert("effortLevel".into(), json!(effort));
+                }
+                if let Some(fast) = settings.fast_mode {
+                    applied.insert("fastMode".into(), json!(fast));
+                }
+                self.process
+                    .control(
+                        json!({"subtype": "apply_flag_settings", "settings": applied}),
+                        self.request_timeout,
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<session::Event> {
         self.process.subscribe()
     }

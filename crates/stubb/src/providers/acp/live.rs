@@ -291,6 +291,24 @@ impl session::Driver for AcpSession {
             .ok_or(Error::Unsupported { operation: "modes" })
     }
 
+    fn set_model_settings(&self, settings: session::ModelSettings) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if settings.fast_mode.is_some() {
+                return Err(Error::Unsupported {
+                    operation: "fast_mode",
+                });
+            }
+            self.connection
+                .apply_model_settings(
+                    &self.session_id,
+                    settings.model.as_deref(),
+                    settings.effort.as_deref(),
+                    self.request_timeout,
+                )
+                .await
+        })
+    }
+
     fn set_mode<'a>(&'a self, mode_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.switch_mode(mode_id))
     }

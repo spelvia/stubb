@@ -28,7 +28,7 @@ while IFS= read -r line; do
   case "$method" in
     initialize) printf '{{"id":%s,"result":{{"userAgent":"stubb-test/0.1.0"}}}}\n' "$id" ;;
     skills/list) printf '{{"id":%s,"result":{{"data":[{{"cwd":"/tmp","skills":[{{"name":"review","path":"/tmp/review/SKILL.md","description":"Review changes","enabled":true}},{{"name":"old","path":"/tmp/old","description":"","enabled":false}}]}}]}}}}\n' "$id" ;;
-    model/list) printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id" ;;
+    model/list) printf '{{"id":%s,"result":{{"data":[{{"id":"first","displayName":"First","supportedReasoningEfforts":[{{"reasoningEffort":"high"}}],"serviceTiers":[{{"id":"priority","name":"Fast"}}]}},{{"id":"second","displayName":"Second","defaultReasoningEffort":"low","supportedReasoningEfforts":[{{"reasoningEffort":"low"}}]}}]}}}}\n' "$id" ;;
     account/rateLimits/read) printf '{{"id":%s,"result":{{"rateLimits":{{"limitId":"codex","planType":"plus","primary":{{"usedPercent":16,"windowDurationMins":10080}}}}}}}}\n' "$id" ;;
     thread/start) printf '{{"id":%s,"result":{{"thread":{{"id":"thread-1","cwd":"/tmp","status":{{"type":"idle"}}}},"model":"gpt-test","cwd":"/tmp"}}}}\n' "$id" ;;
     turn/start)
@@ -660,5 +660,52 @@ async fn invokes_only_catalogued_skills_with_instructions_and_images() {
         ])
     );
     session.close().await.unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn changing_models_clears_the_previous_turn_overrides() {
+    let folder = folder();
+    let codex = provider(&folder, None);
+    let live = codex
+        .start_session(session::Spec {
+            cwd: folder.clone(),
+            settings: session::Settings::default(),
+        })
+        .await
+        .unwrap();
+    live.set_model_settings(session::ModelSettings {
+        model: Some("first".into()),
+        effort: Some("high".into()),
+        fast_mode: Some(true),
+    })
+    .await
+    .unwrap();
+    live.send(crate::turn::Input::text("first")).await.unwrap();
+    live.set_model_settings(session::ModelSettings {
+        model: Some("second".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    live.send(crate::turn::Input::text("second")).await.unwrap();
+    let requests = lines(&folder, "requests")
+        .into_iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(&line).unwrap())
+        .filter(|request| request["method"] == "turn/start")
+        .collect::<Vec<_>>();
+    let [first, second] = requests.as_slice() else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(first["params"]["effort"], "high");
+    assert_eq!(first["params"]["serviceTier"], "priority");
+    assert_eq!(second["params"]["model"], "second");
+    assert_eq!(second["params"]["effort"], "low");
+    assert_eq!(
+        second["params"].get("serviceTier"),
+        Some(&serde_json::Value::Null)
+    );
+    live.close().await.unwrap();
+    codex.shutdown().await;
     std::fs::remove_dir_all(folder).unwrap();
 }

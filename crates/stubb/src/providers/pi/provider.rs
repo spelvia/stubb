@@ -310,7 +310,15 @@ impl Pi {
             conversation,
             settings.append_system_prompt.as_deref(),
         )?;
-        let state = match self.apply(&process, &settings).await {
+        let state = match apply_model_settings(
+            &process,
+            settings.model.as_deref(),
+            settings.effort.as_deref(),
+            self.config.startup_timeout,
+            self.config.request_timeout,
+        )
+        .await
+        {
             Ok(state) => state,
             Err(error) => {
                 process.close().await;
@@ -356,63 +364,9 @@ impl Pi {
         let driver = PiSession {
             process,
             request_timeout: self.config.request_timeout,
+            model_changes: Default::default(),
         };
         Ok(Session::new(info, Arc::new(driver)))
-    }
-
-    /// Applies the requested model and thinking level, and returns Pi's
-    /// state afterwards. Pi silently clamps unsupported thinking levels, so
-    /// Stubb checks them first.
-    async fn apply(&self, process: &PiProcess, settings: &session::Settings) -> Result<Value> {
-        let get_state = json!({ "type": "get_state" });
-        let mut state = process
-            .command(get_state.clone(), self.config.startup_timeout)
-            .await?;
-        let timeout = self.config.request_timeout;
-        let current = state.get("model").map(model_id);
-        if let Some(model) = &settings.model
-            && current.as_ref() != Some(model)
-        {
-            let invalid = |reason: String| Error::InvalidSetting {
-                setting: "model",
-                value: model.clone(),
-                reason,
-            };
-            let Some((provider, id)) = model.split_once('/') else {
-                return Err(invalid("expected <provider>/<model id>".to_owned()));
-            };
-            let set = json!({ "type": "set_model", "provider": provider, "modelId": id });
-            process
-                .command(set, timeout)
-                .await
-                .map_err(|error| match error {
-                    Error::Rpc { message, .. } => invalid(message),
-                    error => error,
-                })?;
-        }
-        if let Some(effort) = &settings.effort {
-            let levels = process
-                .command(json!({ "type": "get_available_thinking_levels" }), timeout)
-                .await?;
-            let levels = levels.get("levels").and_then(Value::as_array);
-            if !levels.into_iter().flatten().any(|level| level == effort) {
-                return Err(Error::InvalidSetting {
-                    setting: "effort",
-                    value: effort.clone(),
-                    reason: "the model does not support this thinking level".to_owned(),
-                });
-            }
-            process
-                .command(
-                    json!({ "type": "set_thinking_level", "level": effort }),
-                    timeout,
-                )
-                .await?;
-        }
-        if settings.model.is_some() || settings.effort.is_some() {
-            state = process.command(get_state, timeout).await?;
-        }
-        Ok(state)
     }
 
     async fn load(&self, id: &str) -> Result<(store::SessionFile, Vec<Value>)> {
@@ -426,6 +380,84 @@ impl Pi {
             Ok((file, entries))
         })
         .await
+    }
+}
+
+/// Applies the requested model and thinking level, and returns Pi's
+/// state afterwards. Pi silently clamps unsupported thinking levels, so
+/// Stubb checks them first.
+pub(super) async fn apply_model_settings(
+    process: &PiProcess,
+    model: Option<&str>,
+    effort: Option<&str>,
+    state_timeout: Duration,
+    timeout: Duration,
+) -> Result<Value> {
+    let get_state = json!({ "type": "get_state" });
+    let mut state = process.command(get_state.clone(), state_timeout).await?;
+    let current = state.get("model").map(model_id);
+    if let Some(model) = model
+        && current.as_deref() != Some(model)
+    {
+        let invalid = |reason: String| Error::InvalidSetting {
+            setting: "model",
+            value: model.to_owned(),
+            reason,
+        };
+        let Some((provider, id)) = model.split_once('/') else {
+            return Err(invalid("expected <provider>/<model id>".to_owned()));
+        };
+        if let Some(effort) = effort {
+            let catalog = process
+                .command(json!({ "type": "get_available_models" }), timeout)
+                .await?;
+            let next = catalog["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|candidate| model_id(candidate) == model);
+            if let Some(next) = next
+                && effort != "off"
+                && !thinking_levels(next).iter().any(|level| level.id == effort)
+            {
+                return Err(invalid_effort(effort));
+            }
+        }
+        let set = json!({ "type": "set_model", "provider": provider, "modelId": id });
+        process
+            .command(set, timeout)
+            .await
+            .map_err(|error| match error {
+                Error::Rpc { message, .. } => invalid(message),
+                error => error,
+            })?;
+    }
+    if let Some(effort) = effort {
+        let levels = process
+            .command(json!({ "type": "get_available_thinking_levels" }), timeout)
+            .await?;
+        let levels = levels.get("levels").and_then(Value::as_array);
+        if !levels.into_iter().flatten().any(|level| level == effort) {
+            return Err(invalid_effort(effort));
+        }
+        process
+            .command(
+                json!({ "type": "set_thinking_level", "level": effort }),
+                timeout,
+            )
+            .await?;
+    }
+    if model.is_some() || effort.is_some() {
+        state = process.command(get_state, timeout).await?;
+    }
+    Ok(state)
+}
+
+fn invalid_effort(effort: &str) -> Error {
+    Error::InvalidSetting {
+        setting: "effort",
+        value: effort.to_owned(),
+        reason: "the model does not support this thinking level".to_owned(),
     }
 }
 
@@ -557,6 +589,87 @@ impl Provider for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_open_pi_session_changes_model_and_validates_thinking_levels() {
+        let cwd = std::env::temp_dir().join(format!("stubb-pi-model-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let executable = cwd.join("pi");
+        crate::process::write_executable(
+            &executable,
+            r#"#!/bin/sh
+model=first
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+      *'"get_state"'*) data='{"model":{"provider":"fixture","id":"'"$model"'","reasoning":true,"contextWindow":1000}}' ;;
+      *'"set_model"'*'"second"'*|*'"second"'*'"set_model"'*) model=second; touch model; data='{}' ;;
+      *'"get_available_models"'*) data='{"models":[{"provider":"fixture","id":"second","reasoning":true,"thinkingLevelMap":{"minimal":null,"medium":null,"high":null}}]}' ;;
+      *'"get_available_thinking_levels"'*) data='{"levels":["off","low"]}' ;;
+      *'"set_thinking_level"'*) touch effort; data='{}' ;;
+      *) exit 1 ;;
+    esac
+    printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
+done
+"#,
+        );
+        let pi = Pi::new(PiConfig {
+            executable,
+            ..Default::default()
+        });
+        let live = pi
+            .start_session(session::Spec {
+                cwd: cwd.clone(),
+                settings: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            live.set_model_settings(session::ModelSettings {
+                model: Some("fixture/second".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            })
+            .await,
+            Err(Error::InvalidSetting {
+                setting: "effort",
+                ..
+            })
+        ));
+        assert!(!cwd.join("model").exists());
+        live.set_model_settings(session::ModelSettings {
+            model: Some("fixture/second".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(cwd.join("model").is_file() && cwd.join("effort").is_file());
+        assert!(matches!(
+            live.set_model_settings(session::ModelSettings {
+                effort: Some("high".into()),
+                ..Default::default()
+            })
+            .await,
+            Err(Error::InvalidSetting {
+                setting: "effort",
+                ..
+            })
+        ));
+        assert!(matches!(
+            live.set_model_settings(session::ModelSettings {
+                fast_mode: Some(true),
+                ..Default::default()
+            })
+            .await,
+            Err(Error::Unsupported {
+                operation: "fast_mode"
+            })
+        ));
+        live.close().await.unwrap();
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
 
     #[test]
     fn lists_thinking_levels_like_pi() {

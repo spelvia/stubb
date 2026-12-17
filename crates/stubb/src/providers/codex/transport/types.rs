@@ -431,6 +431,12 @@ pub(crate) struct TurnStartParams<'a> {
     /// The reasoning summary to ask for, such as `auto`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize)]
