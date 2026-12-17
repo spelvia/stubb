@@ -558,6 +558,50 @@ impl Provider for Pi {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_keeps_events_emitted_before_open_returns() {
+        let cwd = std::env::temp_dir().join(format!("stubb-pi-startup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let executable = cwd.join("pi");
+        crate::process::write_executable(
+            &executable,
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"model_change","model":{"id":"fixture"}}'
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+    case "$line" in
+      *'"type":"abort"'*) printf '%s\n' '{"type":"queue_update","steering":[]}' ;;
+    esac
+done
+"#,
+        );
+        let pi = Pi::new(PiConfig {
+            executable,
+            ..Default::default()
+        });
+        let live = pi
+            .start_session(session::Spec {
+                cwd: cwd.clone(),
+                settings: Default::default(),
+            })
+            .await
+            .unwrap();
+        let (initial, mut events) = live.subscribe_with_initial_events().unwrap();
+        assert!(
+            matches!(&initial[..], [session::Event::Raw { name, .. }] if name == "pi/model_change")
+        );
+        live.interrupt("fixture").await.unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, session::Event::Raw { name, .. } if name == "pi/queue_update"));
+        live.close().await.unwrap();
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
     #[test]
     fn lists_thinking_levels_like_pi() {
         let ids = |model: Value| -> Vec<String> {

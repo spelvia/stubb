@@ -85,6 +85,13 @@ impl Session {
         &self.info
     }
 
+    /// Takes any buffered startup events and subscribes to later events without a gap.
+    pub fn subscribe_with_initial_events(
+        &self,
+    ) -> Result<(Vec<Event>, broadcast::Receiver<Event>)> {
+        self.driver.subscribe_with_initial_events()
+    }
+
     /// Receives events emitted after this call.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.driver.subscribe()

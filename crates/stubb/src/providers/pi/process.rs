@@ -57,7 +57,14 @@ pub(super) struct PiProcess {
     tasks: Vec<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct StartupEvents {
+    events: Vec<session::Event>,
+    overflow: bool,
+}
+
 struct Shared {
+    startup: Mutex<Option<StartupEvents>>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>,
     next_id: AtomicU64,
@@ -87,6 +94,7 @@ impl PiProcess {
         if let Some(agent_dir) = launch.agent_dir {
             command.env("PI_CODING_AGENT_DIR", agent_dir);
         }
+        let buffer_startup = !matches!(launch.conversation, Conversation::None);
         match launch.conversation {
             Conversation::None => {
                 command.arg("--no-session");
@@ -115,6 +123,7 @@ impl PiProcess {
         let stderr = child.stderr.take().expect("stderr is piped");
 
         let shared = Arc::new(Shared {
+            startup: Mutex::new(buffer_startup.then(StartupEvents::default)),
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
@@ -148,7 +157,22 @@ impl PiProcess {
     }
 
     pub(super) fn subscribe(&self) -> broadcast::Receiver<session::Event> {
+        let mut startup = self.shared.startup.lock().expect("startup lock");
+        *startup = None;
         self.shared.events.subscribe()
+    }
+
+    pub(super) fn subscribe_with_initial_events(
+        &self,
+    ) -> Result<(Vec<session::Event>, broadcast::Receiver<session::Event>)> {
+        let mut startup = self.shared.startup.lock().expect("startup lock");
+        let initial = startup.take().unwrap_or_default();
+        if initial.overflow {
+            return Err(Error::Io(std::io::Error::other(
+                "Pi startup event buffer overflow",
+            )));
+        }
+        Ok((initial.events, self.shared.events.subscribe()))
     }
 
     pub(super) fn set_context_window(&self, context_window: Option<i64>) {
@@ -311,6 +335,13 @@ impl Shared {
     }
 
     fn emit(&self, events: Vec<session::Event>) {
+        let mut startup = self.startup.lock().expect("startup lock");
+        if let Some(initial) = startup.as_mut() {
+            let remaining = EVENT_BUFFER - initial.events.len();
+            initial.overflow |= events.len() > remaining;
+            initial.events.extend(events.into_iter().take(remaining));
+            return;
+        }
         for event in events {
             // No subscribers is fine; the event is simply dropped.
             let _ = self.events.send(event);

@@ -15,6 +15,10 @@ use crate::{BoxFuture, Error, Result, observation, request, turn};
 /// [`Event::Status`] `Idle` once the turn is over. Every item event names
 /// that turn.
 pub trait Driver: Send + Sync {
+    fn subscribe_with_initial_events(&self) -> Result<(Vec<Event>, broadcast::Receiver<Event>)> {
+        Ok((Vec::new(), self.subscribe()))
+    }
+
     /// A receiver for events emitted from now on.
     fn subscribe(&self) -> broadcast::Receiver<Event>;
     /// Attributed stream. The default explicitly reports unavailable support.

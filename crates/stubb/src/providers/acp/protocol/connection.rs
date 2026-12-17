@@ -67,8 +67,9 @@ impl Connection {
         cwd: &Path,
         timeout: Duration,
         auth_method: Option<&str>,
+        native_presentation_updates: bool,
     ) -> Result<Self> {
-        let state = Arc::new(State::new());
+        let state = Arc::new(State::new(native_presentation_updates));
         let (child, (cx, stop, driver)) = match connector {
             Connector::Process {
                 launch,
@@ -442,6 +443,7 @@ pub(in crate::providers::acp) struct State {
     next_request: AtomicU64,
     closing: AtomicBool,
     stderr_tail: Mutex<String>,
+    native_presentation_updates: bool,
 }
 
 #[derive(Default)]
@@ -458,16 +460,21 @@ struct Inner {
     modes: Option<wire::SessionModeState>,
     pending: HashMap<String, Pending>,
     closed: Option<String>,
+    initial_updates: Vec<(String, Value)>,
+    initial_bytes: usize,
+    startup_events: Option<Vec<session::Event>>,
+    startup_overflow: bool,
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(native_presentation_updates: bool) -> Self {
         Self {
             events: broadcast::channel(EVENT_BUFFER).0,
             inner: Mutex::new(Inner::default()),
             next_request: AtomicU64::new(1),
             closing: AtomicBool::new(false),
             stderr_tail: Mutex::new(String::new()),
+            native_presentation_updates,
         }
     }
 
@@ -475,12 +482,30 @@ impl State {
         self.inner.lock().expect("state lock")
     }
 
+    pub(in crate::providers::acp) fn buffer_startup(&self) {
+        self.lock().startup_events = Some(Vec::new());
+    }
+
     pub(in crate::providers::acp) fn subscribe(&self) -> broadcast::Receiver<session::Event> {
+        let mut inner = self.lock();
+        inner.startup_events = None;
+        inner.initial_updates.clear();
+        inner.initial_bytes = 0;
+        inner.startup_overflow = false;
         self.events.subscribe()
     }
 
     pub(in crate::providers::acp) fn emit(&self, event: session::Event) {
-        let _ = self.events.send(event);
+        let mut inner = self.lock();
+        if let Some(events) = &mut inner.startup_events {
+            if events.len() == EVENT_BUFFER {
+                inner.startup_overflow = true;
+            } else {
+                events.push(event);
+            }
+        } else {
+            let _ = self.events.send(event);
+        }
     }
 
     /// Records the session this connection serves.
@@ -580,7 +605,69 @@ impl State {
         Some((turn, events))
     }
 
+    pub(in crate::providers::acp) fn subscribe_with_initial_events(
+        &self,
+    ) -> Result<(Vec<session::Event>, broadcast::Receiver<session::Event>)> {
+        let mut inner = self.lock();
+        let startup = inner.startup_events.take().unwrap_or_default();
+        let replay = std::mem::take(&mut inner.initial_updates);
+        if std::mem::take(&mut inner.initial_bytes) > 32 * 1024 * 1024 {
+            return Err(Error::Io(std::io::Error::other(
+                "ACP replay exceeds 32 MiB",
+            )));
+        }
+        if std::mem::take(&mut inner.startup_overflow) {
+            return Err(Error::Io(std::io::Error::other(
+                "ACP startup event buffer overflow",
+            )));
+        }
+        let events = replay
+            .into_iter()
+            .filter(|(id, _)| Some(id) == inner.session_id.as_ref())
+            .map(|(_, payload)| session::Event::Raw {
+                name: "acp/initial_update".into(),
+                payload,
+            })
+            .chain(startup)
+            .collect();
+        Ok((events, self.events.subscribe()))
+    }
+
     fn update(&self, params: Value) {
+        if let Some(id) = params["sessionId"].as_str() {
+            let mut inner = self.lock();
+            match &inner.session_id {
+                None => {
+                    if inner.startup_events.is_some() && inner.initial_bytes <= 32 * 1024 * 1024 {
+                        inner.initial_bytes += params.to_string().len();
+                        if inner.initial_bytes <= 32 * 1024 * 1024 {
+                            inner.initial_updates.push((id.to_owned(), params));
+                        }
+                    }
+                    return;
+                }
+                Some(session) if session != id => return,
+                Some(_) => {}
+            }
+        }
+        if self.native_presentation_updates
+            && matches!(
+                params
+                    .pointer("/update/sessionUpdate")
+                    .and_then(Value::as_str),
+                Some(
+                    "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                )
+            )
+        {
+            self.emit(session::Event::Raw {
+                name: "acp/presentation_update".into(),
+                payload: params.clone(),
+            });
+        }
         let notification = match serde_json::from_value::<wire::SessionNotification>(params.clone())
         {
             Ok(notification) => notification,
@@ -1102,5 +1189,42 @@ mod tests {
             assert!(contained(&root.join("link/passwd"), &roots).is_none());
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_subscription_preserves_updates_on_both_sides_of_attach() {
+        let state = State::new(false);
+        state.buffer_startup();
+        let early = serde_json::json!({"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"history"}}});
+        let commands = |name| {
+            serde_json::json!({
+                "sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":name,"description":"Fixture command"}]
+            })
+        };
+        let setup = commands("setup");
+        let live = commands("live");
+        let update =
+            |commands: &Value| serde_json::json!({"sessionId":"fixture","update":commands});
+
+        state.update(early.clone());
+        state.attach("fixture", Path::new("/"), &[], false);
+        state.update(update(&setup));
+
+        let (initial, mut receiver) = state.subscribe_with_initial_events().unwrap();
+        assert!(
+            matches!(initial.as_slice(), [
+            session::Event::Raw { name: early_name, payload: early_payload },
+            session::Event::Raw { name: setup_name, payload: setup_payload },
+        ] if early_name == "acp/initial_update" && *early_payload == early
+            && setup_name == "available_commands_update" && *setup_payload == setup),
+            "{initial:?}"
+        );
+
+        state.update(update(&live));
+        assert!(matches!(receiver.try_recv().unwrap(),
+            session::Event::Raw { name, payload } if name == "available_commands_update" && payload == live));
+        assert!(receiver.try_recv().is_err());
     }
 }

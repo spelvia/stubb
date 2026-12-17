@@ -38,6 +38,12 @@ pub struct AcpConfig {
     pub startup_timeout: Duration,
     /// Deadline for other requests, such as changing a setting.
     pub request_timeout: Duration,
+    /// Prefer loading history when the agent also supports silent resume.
+    /// Use `Session::subscribe_with_initial_events` to take the replay.
+    pub replay_history: bool,
+    /// Preserve raw updates for host presentation.
+    /// Use `Session::subscribe_with_initial_events` to receive buffered startup updates.
+    pub native_presentation_updates: bool,
     /// An `authMethods` id to `authenticate` with after `initialize`, for
     /// agents that require it. See [`Report::auth_methods`](super::Report::auth_methods).
     pub auth_method: Option<String>,
@@ -52,6 +58,8 @@ impl AcpConfig {
             environment: Environment::inherit(),
             startup_timeout: Duration::from_secs(120),
             request_timeout: Duration::from_secs(60),
+            replay_history: false,
+            native_presentation_updates: false,
             auth_method: None,
         }
     }
@@ -96,6 +104,17 @@ impl AcpProvider {
         }
     }
 
+    /// Whether the connected agent advertises an operation to restore a session.
+    pub fn can_restore_session(&self) -> bool {
+        self.capabilities
+            .lock()
+            .expect("capabilities lock")
+            .as_ref()
+            .is_some_and(|capabilities| {
+                capabilities.load_session || capabilities.session_capabilities.resume.is_some()
+            })
+    }
+
     pub fn config(&self) -> &AcpConfig {
         &self.config
     }
@@ -111,6 +130,7 @@ impl AcpProvider {
             cwd,
             self.config.startup_timeout,
             self.config.auth_method.as_deref(),
+            self.config.native_presentation_updates,
         )
         .await?;
         *self.capabilities.lock().expect("capabilities lock") =
@@ -364,6 +384,11 @@ impl AcpProvider {
                 error => error,
             }
         }
+        if self.config.native_presentation_updates
+            || (resume.is_some() && self.config.replay_history)
+        {
+            connection.state.buffer_startup();
+        }
         let (session_id, modes, options) = match resume {
             None => {
                 let request = wire::NewSessionRequest::new(cwd.to_path_buf())
@@ -371,7 +396,10 @@ impl AcpProvider {
                 let response = connection.request("session/new", request, timeout).await?;
                 (response.session_id, response.modes, response.config_options)
             }
-            Some(id) if capabilities.session_capabilities.resume.is_some() => {
+            Some(id)
+                if capabilities.session_capabilities.resume.is_some()
+                    && !(self.config.replay_history && capabilities.load_session) =>
+            {
                 let request = wire::ResumeSessionRequest::new(id.to_owned(), cwd.to_path_buf())
                     .additional_directories(directories);
                 let response = connection

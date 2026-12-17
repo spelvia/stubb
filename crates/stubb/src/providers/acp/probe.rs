@@ -117,9 +117,12 @@ pub async fn probe(
         environment: environment.clone(),
     };
     let cwd = std::env::temp_dir();
-    let opened = tokio::time::timeout(timeout, Connection::open(&connector, &cwd, timeout, None))
-        .await
-        .unwrap_or(Err(crate::Error::Timeout(timeout)));
+    let opened = tokio::time::timeout(
+        timeout,
+        Connection::open(&connector, &cwd, timeout, None, false),
+    )
+    .await
+    .unwrap_or(Err(crate::Error::Timeout(timeout)));
     match opened {
         Ok(connection) => {
             connection.shutdown().await;

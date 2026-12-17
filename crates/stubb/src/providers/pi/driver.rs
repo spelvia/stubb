@@ -17,6 +17,12 @@ impl session::Driver for PiSession {
         self.process.subscribe()
     }
 
+    fn subscribe_with_initial_events(
+        &self,
+    ) -> Result<(Vec<session::Event>, broadcast::Receiver<session::Event>)> {
+        self.process.subscribe_with_initial_events()
+    }
+
     fn skills(&self) -> BoxFuture<'_, Result<Vec<session::Skill>>> {
         Box::pin(async {
             let catalog = self

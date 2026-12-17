@@ -291,6 +291,12 @@ impl session::Driver for AcpSession {
             .ok_or(Error::Unsupported { operation: "modes" })
     }
 
+    fn subscribe_with_initial_events(
+        &self,
+    ) -> Result<(Vec<session::Event>, broadcast::Receiver<session::Event>)> {
+        self.connection.state.subscribe_with_initial_events()
+    }
+
     fn set_mode<'a>(&'a self, mode_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.switch_mode(mode_id))
     }
