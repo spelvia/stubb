@@ -40,6 +40,7 @@ while IFS= read -r line; do
           printf '%s\n' '{{"method":"serverRequest/resolved","params":{{"threadId":"thread-1","requestId":901}}}}'
           ;;
       esac ;;
+    thread/sample) printf '{{"id":%s,"result":{{"sourceTurnId":"turn-1","text":" Next question "}}}}\n' "$id" ;;
     thread/backgroundTerminals/list) printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id" ;;
     thread/fork)
       case "$line" in
@@ -105,6 +106,35 @@ async fn eventually(done: impl Fn() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     done()
+}
+
+#[tokio::test]
+async fn sampling_ignores_a_response_from_a_different_turn() {
+    let folder = folder();
+    let codex = provider(&folder, None);
+    let live = codex
+        .start_session(session::Spec {
+            cwd: folder.clone(),
+            settings: session::Settings::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        live.sample("turn-1", "Predict the next question")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Next question")
+    );
+    assert!(
+        live.sample("stale", "Predict the next question")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    live.close().await.unwrap();
+    codex.shutdown().await;
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[tokio::test]

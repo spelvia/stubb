@@ -204,6 +204,16 @@ impl Session {
         self.driver.respond(request_id, decision).await
     }
 
+    /// Enables or pauses unsolicited native prompt suggestions.
+    pub async fn set_prompt_suggestions(&self, enabled: bool) -> Result<()> {
+        self.driver.set_prompt_suggestions(enabled).await
+    }
+
+    /// Samples a completed turn with a host prompt without advancing the conversation.
+    pub async fn sample(&self, turn_id: &str, prompt: &str) -> Result<Option<String>> {
+        self.driver.sample(turn_id, prompt).await
+    }
+
     /// Detaches from the session. Stored history is kept.
     pub async fn close(&self) -> Result<()> {
         self.driver.close().await

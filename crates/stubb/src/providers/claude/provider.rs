@@ -29,6 +29,8 @@ const DEFAULT_TURN_PAGE: usize = 20;
 pub struct ClaudeConfig {
     /// The `claude` executable; a bare name is resolved through `PATH`.
     pub executable: PathBuf,
+    /// Whether to request Claude Code native prompt suggestions.
+    pub prompt_suggestions: bool,
     /// Claude Code's configuration directory, where sessions are stored.
     /// Defaults to `$CLAUDE_CONFIG_DIR`, then `~/.claude`.
     pub config_dir: Option<PathBuf>,
@@ -52,6 +54,7 @@ impl Default for ClaudeConfig {
     fn default() -> Self {
         Self {
             executable: PathBuf::from("claude"),
+            prompt_suggestions: false,
             config_dir: None,
             startup_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(30),
@@ -363,10 +366,9 @@ impl Claude {
         let mut display = self.config.thinking_display.as_deref();
         let (process, init) = loop {
             let process = ClaudeProcess::spawn(&launch(display))?;
-            match process
-                .control(process::initialize_request(), self.config.startup_timeout)
-                .await
-            {
+            let mut request = process::initialize_request();
+            request["promptSuggestions"] = Value::Bool(self.config.prompt_suggestions);
+            match process.control(request, self.config.startup_timeout).await {
                 Ok(init) => break (process, init),
                 Err(error) => {
                     process.close().await;

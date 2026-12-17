@@ -37,6 +37,18 @@ impl session::Driver for ClaudeSession {
         })
     }
 
+    fn set_prompt_suggestions(&self, enabled: bool) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.process
+                .control(
+                    json!({"subtype": "set_prompt_suggestions_paused", "paused": !enabled}),
+                    self.request_timeout,
+                )
+                .await
+                .map(|_| ())
+        })
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<session::Event> {
         self.process.subscribe()
     }

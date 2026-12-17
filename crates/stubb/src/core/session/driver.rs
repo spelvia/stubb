@@ -159,6 +159,24 @@ pub trait Driver: Send + Sync {
             })
         })
     }
+    fn set_prompt_suggestions(&self, _enabled: bool) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "set_prompt_suggestions",
+            })
+        })
+    }
+    fn sample<'a>(
+        &'a self,
+        _turn_id: &'a str,
+        _prompt: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "sample",
+            })
+        })
+    }
     /// Detaches from the session, announcing [`Event::Closed`] with
     /// [`super::CloseReason::Client`] if it was still live.
     fn close(&self) -> BoxFuture<'_, Result<()>>;
