@@ -67,8 +67,9 @@ impl Connection {
         cwd: &Path,
         timeout: Duration,
         auth_method: Option<&str>,
+        client_file_system: bool,
     ) -> Result<Self> {
-        let state = Arc::new(State::new());
+        let state = Arc::new(State::new(client_file_system));
         let (child, (cx, stop, driver)) = match connector {
             Connector::Process {
                 launch,
@@ -117,8 +118,8 @@ impl Connection {
     ) -> Result<wire::InitializeResponse> {
         let capabilities = wire::ClientCapabilities::new()
             .fs(wire::FileSystemCapabilities::new()
-                .read_text_file(true)
-                .write_text_file(true))
+                .read_text_file(self.state.client_file_system)
+                .write_text_file(self.state.client_file_system))
             .terminal(false)
             .elicitation(
                 wire::ElicitationCapabilities::new()
@@ -441,6 +442,7 @@ pub(in crate::providers::acp) struct State {
     inner: Mutex<Inner>,
     next_request: AtomicU64,
     closing: AtomicBool,
+    client_file_system: bool,
     stderr_tail: Mutex<String>,
 }
 
@@ -461,12 +463,13 @@ struct Inner {
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(client_file_system: bool) -> Self {
         Self {
             events: broadcast::channel(EVENT_BUFFER).0,
             inner: Mutex::new(Inner::default()),
             next_request: AtomicU64::new(1),
             closing: AtomicBool::new(false),
+            client_file_system,
             stderr_tail: Mutex::new(String::new()),
         }
     }
@@ -529,6 +532,9 @@ impl State {
 
     /// Where the agent may read (`write` false) or write files.
     fn roots(&self, write: bool) -> Vec<PathBuf> {
+        if !self.client_file_system {
+            return Vec::new();
+        }
         let inner = self.lock();
         if write {
             inner.roots.iter().take(1).cloned().collect()
@@ -1085,6 +1091,14 @@ async fn write_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_filesystem_has_no_allowed_roots() {
+        let state = State::new(false);
+        state.attach("fixture", Path::new("/workspace"), &[], false);
+        assert!(state.roots(false).is_empty());
+        assert!(state.roots(true).is_empty());
+    }
 
     #[test]
     fn files_must_lie_within_the_session_folders() {
