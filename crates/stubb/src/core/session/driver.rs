@@ -159,6 +159,9 @@ pub trait Driver: Send + Sync {
             })
         })
     }
+    fn steer<'a>(&'a self, _turn_id: &'a str, _input: turn::Input) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unsupported { operation: "steer" }) })
+    }
     /// Detaches from the session, announcing [`Event::Closed`] with
     /// [`super::CloseReason::Client`] if it was still live.
     fn close(&self) -> BoxFuture<'_, Result<()>>;

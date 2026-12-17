@@ -28,6 +28,14 @@ pub(super) struct CodexSession {
     pub(super) reasoning_summary: Option<String>,
 }
 
+fn user_input(input: &turn::Input) -> impl Iterator<Item = types::UserInput<'_>> {
+    input
+        .images
+        .iter()
+        .map(|image| types::UserInput::LocalImage { path: &image.path })
+        .chain([types::UserInput::Text { text: &input.text }])
+}
+
 impl CodexSession {
     async fn list_skills(&self) -> Result<Vec<session::Skill>> {
         #[derive(serde::Deserialize)]
@@ -80,11 +88,7 @@ impl CodexSession {
                     sandbox_policy: overrides.as_ref().and_then(Permissions::turn_sandbox),
                     summary: self.reasoning_summary.as_deref(),
                     thread_id: &self.thread_id,
-                    input: input
-                        .images
-                        .iter()
-                        .map(|image| types::UserInput::LocalImage { path: &image.path })
-                        .chain([types::UserInput::Text { text: &input.text }])
+                    input: user_input(&input)
                         .chain(skill.map(|s| types::UserInput::Skill {
                             name: &s.name,
                             path: &s.id,
@@ -240,6 +244,17 @@ impl session::Driver for CodexSession {
                     reason: "skill unavailable in this session".into(),
                 })?;
             self.start_turn(input, Some(&skill)).await
+        })
+    }
+
+    fn steer<'a>(&'a self, turn_id: &'a str, input: turn::Input) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let items: Vec<_> = user_input(&input).collect();
+            self.connection.request::<_, Value>(
+                "turn/steer",
+                &serde_json::json!({"threadId": self.thread_id, "expectedTurnId": turn_id, "input": items}),
+                self.request_timeout,
+            ).await.map(|_| ())
         })
     }
 

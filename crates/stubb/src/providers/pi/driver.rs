@@ -8,8 +8,21 @@ use super::process::PiProcess;
 use crate::{BoxFuture, Error, Result, session, turn};
 
 pub(super) struct PiSession {
+    pub(super) session_id: String,
     pub(super) process: Arc<PiProcess>,
     pub(super) request_timeout: Duration,
+}
+
+async fn images(input: Vec<turn::Image>) -> Result<Vec<serde_json::Value>> {
+    let mut images = Vec::with_capacity(input.len());
+    for image in input {
+        images.push(json!({
+            "type": "image",
+            "data": image.base64().await?,
+            "mimeType": image.mime_type,
+        }));
+    }
+    Ok(images)
 }
 
 impl session::Driver for PiSession {
@@ -63,19 +76,27 @@ impl session::Driver for PiSession {
                     stderr: "the Pi process for this session has exited".to_owned(),
                 });
             }
-            let mut images = Vec::with_capacity(input.images.len());
-            for image in &input.images {
-                images.push(json!({
-                    "type": "image",
-                    "data": image.base64().await?,
-                    "mimeType": image.mime_type,
-                }));
-            }
+            let images = images(input.images).await?;
             let turn_id = self
                 .process
                 .send_user(&input.text, images, self.request_timeout)
                 .await?;
             Ok(turn::Receipt { turn_id })
+        })
+    }
+
+    fn steer<'a>(&'a self, turn_id: &'a str, input: turn::Input) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let images = images(input.images).await?;
+            self.process
+                .steer(
+                    &self.session_id,
+                    turn_id,
+                    &input.text,
+                    images,
+                    self.request_timeout,
+                )
+                .await
         })
     }
 

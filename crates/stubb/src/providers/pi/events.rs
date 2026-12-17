@@ -69,6 +69,7 @@ impl SessionState {
         let mut events = self.begin(turn_id.to_owned());
         events.push(user_message(
             turn_id,
+            turn_id,
             vec![UserContent::Text {
                 text: text.to_owned(),
             }],
@@ -152,6 +153,10 @@ impl SessionState {
                         Vec::new()
                     }
                     Some("user") if self.awaiting_prompt => self.prompt_started(message),
+                    Some("user") if self.turn_id.is_some() => {
+                        let content = history::user_content(&message["content"]);
+                        vec![user_message(&self.turn(), &turn_id(message), content)]
+                    }
                     _ => Vec::new(),
                 }
             }
@@ -189,8 +194,12 @@ impl SessionState {
         self.prompted = Some(id.clone());
         let content = history::user_content(message.get("content").unwrap_or(&Value::Null));
         let mut events = self.begin(id.clone());
-        events.push(user_message(&id, content));
+        events.push(user_message(&id, &id, content));
         events
+    }
+
+    pub(super) fn turn_is_active(&self, id: &str) -> bool {
+        self.turn_id.as_deref() == Some(id)
     }
 
     fn turn(&self) -> String {
@@ -446,11 +455,11 @@ pub(super) fn turn_id(message: &Value) -> String {
         .to_string()
 }
 
-fn user_message(turn_id: &str, content: Vec<UserContent>) -> Event {
+fn user_message(turn_id: &str, item_id: &str, content: Vec<UserContent>) -> Event {
     Event::ItemEnd {
         turn_id: turn_id.to_owned(),
         item: Item::UserMessage {
-            id: turn_id.to_owned(),
+            id: item_id.to_owned(),
             content,
         },
     }
@@ -657,5 +666,16 @@ mod tests {
             if compaction.status == turn::CompactionStatus::Failed
                 && compaction.trigger == Some(turn::CompactionTrigger::Overflow)
                 && compaction.error.as_deref() == Some("summary failed")));
+    }
+    #[test]
+    fn steering_user_messages_remain_on_the_existing_live_turn() {
+        let mut state = SessionState::default();
+        assert!(state.prompt_sent());
+        state.event(&json!({"type":"message_start","message":{"role":"user","timestamp":17,"content":"start"}}));
+        let next = state.event(&json!({"type":"message_start","message":{"role":"user","timestamp":23,"content":"steer"}}));
+        assert!(
+            matches!(&next[..], [Event::ItemEnd { turn_id, item: Item::UserMessage { id, .. } }]
+            if turn_id == "17" && id == "23")
+        );
     }
 }

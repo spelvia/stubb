@@ -54,6 +54,7 @@ pub(super) struct Launch<'a> {
 pub(super) struct PiProcess {
     shared: Arc<Shared>,
     child: tokio::sync::Mutex<Child>,
+    input: tokio::sync::Mutex<()>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -139,6 +140,7 @@ impl PiProcess {
         Ok(Self {
             shared,
             child: tokio::sync::Mutex::new(child),
+            input: tokio::sync::Mutex::new(()),
             tasks: vec![reader_task, stderr_task],
         })
     }
@@ -218,6 +220,7 @@ impl PiProcess {
         images: Vec<Value>,
         timeout: Duration,
     ) -> Result<String> {
+        let _input = self.input.lock().await;
         if !self.shared.state.lock().expect("state lock").prompt_sent() {
             return Err(Error::Rpc {
                 method: "prompt".to_owned(),
@@ -261,6 +264,35 @@ impl PiProcess {
             }),
             Err(_) => Err(Error::Timeout(timeout)),
         }
+    }
+
+    pub(super) async fn steer(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        text: &str,
+        images: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<()> {
+        let _input = self.input.lock().await;
+        if !self
+            .shared
+            .state
+            .lock()
+            .expect("state lock")
+            .turn_is_active(turn_id)
+        {
+            return Err(Error::TurnNotFound {
+                session_id: session_id.to_owned(),
+                id: turn_id.to_owned(),
+            });
+        }
+        self.command(
+            json!({"type": "steer", "message": text, "images": images}),
+            timeout,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Closes stdin and waits briefly for a clean exit before killing.

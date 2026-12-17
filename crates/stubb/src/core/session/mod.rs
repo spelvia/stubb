@@ -204,6 +204,11 @@ impl Session {
         self.driver.respond(request_id, decision).await
     }
 
+    /// Adds input to the currently running turn.
+    pub async fn steer(&self, turn_id: &str, input: turn::Input) -> Result<()> {
+        self.driver.steer(turn_id, input).await
+    }
+
     /// Detaches from the session. Stored history is kept.
     pub async fn close(&self) -> Result<()> {
         self.driver.close().await

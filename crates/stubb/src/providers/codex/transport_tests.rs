@@ -40,6 +40,7 @@ while IFS= read -r line; do
           printf '%s\n' '{{"method":"serverRequest/resolved","params":{{"threadId":"thread-1","requestId":901}}}}'
           ;;
       esac ;;
+    turn/steer) printf '{{"id":%s,"result":{{"turnId":"turn-1"}}}}\n' "$id" ;;
     thread/backgroundTerminals/list) printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id" ;;
     thread/fork)
       case "$line" in
@@ -660,5 +661,32 @@ async fn invokes_only_catalogued_skills_with_instructions_and_images() {
         ])
     );
     session.close().await.unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn steering_targets_the_requested_turn() {
+    let folder = folder();
+    let codex = provider(&folder, None);
+    let live = codex
+        .start_session(session::Spec {
+            cwd: folder.clone(),
+            settings: session::Settings::default(),
+        })
+        .await
+        .unwrap();
+    let receipt = live.send(crate::turn::Input::text("start")).await.unwrap();
+    live.steer(&receipt.turn_id, crate::turn::Input::text("follow-up"))
+        .await
+        .unwrap();
+    let request = lines(&folder, "requests")
+        .into_iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(&line).unwrap())
+        .find(|request| request["method"] == "turn/steer")
+        .unwrap();
+    assert_eq!(request["params"]["expectedTurnId"], receipt.turn_id);
+    assert_eq!(request["params"]["input"][0]["text"], "follow-up");
+    live.close().await.unwrap();
+    codex.shutdown().await;
     std::fs::remove_dir_all(folder).unwrap();
 }

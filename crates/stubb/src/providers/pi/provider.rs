@@ -354,6 +354,7 @@ impl Pi {
             summary,
         };
         let driver = PiSession {
+            session_id: info.summary.id.clone(),
             process,
             request_timeout: self.config.request_timeout,
         };
@@ -557,6 +558,52 @@ impl Provider for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_steers_only_the_active_turn() {
+        let cwd = std::env::temp_dir().join(format!("stubb-pi-steer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let executable = cwd.join("pi");
+        crate::process::write_executable(
+            &executable,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+    case "$line" in
+      *'"type":"prompt"'*)
+        printf '%s\n' '{"type":"message_start","message":{"role":"user","timestamp":17,"content":"start"}}' ;;
+      *'"type":"steer"'*) printf '%s\n' "$line" >> steering ;;
+    esac
+done
+"#,
+        );
+        let pi = Pi::new(PiConfig {
+            executable,
+            ..Default::default()
+        });
+        let live = pi
+            .start_session(session::Spec {
+                cwd: cwd.clone(),
+                settings: Default::default(),
+            })
+            .await
+            .unwrap();
+        let receipt = live.send(turn::Input::text("start")).await.unwrap();
+        assert!(matches!(
+            live.steer("stale", turn::Input::text("discard")).await,
+            Err(Error::TurnNotFound { .. })
+        ));
+        live.steer(&receipt.turn_id, turn::Input::text("new instruction"))
+            .await
+            .unwrap();
+        live.close().await.unwrap();
+        let requests = std::fs::read_to_string(cwd.join("steering")).unwrap();
+        let request: Value = serde_json::from_str(requests.trim()).unwrap();
+        assert_eq!(request["message"], "new instruction");
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
 
     #[test]
     fn lists_thinking_levels_like_pi() {
