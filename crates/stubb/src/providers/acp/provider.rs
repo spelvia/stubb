@@ -38,6 +38,8 @@ pub struct AcpConfig {
     pub startup_timeout: Duration,
     /// Deadline for other requests, such as changing a setting.
     pub request_timeout: Duration,
+    /// Do not put unsupported system instructions into a user prompt.
+    pub system_prompt_only: bool,
     /// An `authMethods` id to `authenticate` with after `initialize`, for
     /// agents that require it. See [`Report::auth_methods`](super::Report::auth_methods).
     pub auth_method: Option<String>,
@@ -52,6 +54,7 @@ impl AcpConfig {
             environment: Environment::inherit(),
             startup_timeout: Duration::from_secs(120),
             request_timeout: Duration::from_secs(60),
+            system_prompt_only: false,
             auth_method: None,
         }
     }
@@ -358,6 +361,11 @@ impl AcpProvider {
             Vec::new()
         };
         let timeout = self.config.startup_timeout;
+        let system_prompt = settings
+            .append_system_prompt
+            .as_ref()
+            .filter(|_| capabilities.session_capabilities.system_prompt.is_some())
+            .map(|text| wire::SystemPrompt::new(vec![wire::ContentBlock::from(text.clone())]));
         fn not_found(id: &str) -> impl FnOnce(Error) -> Error + '_ {
             move |error| match error {
                 Error::Rpc { code: -32002, .. } => Error::SessionNotFound { id: id.to_owned() },
@@ -367,13 +375,15 @@ impl AcpProvider {
         let (session_id, modes, options) = match resume {
             None => {
                 let request = wire::NewSessionRequest::new(cwd.to_path_buf())
-                    .additional_directories(directories);
+                    .additional_directories(directories)
+                    .system_prompt(system_prompt.clone());
                 let response = connection.request("session/new", request, timeout).await?;
                 (response.session_id, response.modes, response.config_options)
             }
             Some(id) if capabilities.session_capabilities.resume.is_some() => {
                 let request = wire::ResumeSessionRequest::new(id.to_owned(), cwd.to_path_buf())
-                    .additional_directories(directories);
+                    .additional_directories(directories)
+                    .system_prompt(system_prompt.clone());
                 let response = connection
                     .request("session/resume", request, timeout)
                     .await
@@ -386,7 +396,8 @@ impl AcpProvider {
             }
             Some(id) if capabilities.load_session => {
                 let request = wire::LoadSessionRequest::new(id.to_owned(), cwd.to_path_buf())
-                    .additional_directories(directories);
+                    .additional_directories(directories)
+                    .system_prompt(system_prompt.clone());
                 let response = connection
                     .request("session/load", request, timeout)
                     .await
@@ -457,8 +468,7 @@ impl AcpProvider {
             session_id,
             request_timeout: self.config.request_timeout,
             instructions: std::sync::Mutex::new(
-                resume
-                    .is_none()
+                (resume.is_none() && system_prompt.is_none() && !self.config.system_prompt_only)
                     .then(|| settings.append_system_prompt.clone())
                     .flatten()
                     .filter(|text| !text.trim().is_empty()),

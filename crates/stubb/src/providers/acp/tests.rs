@@ -33,6 +33,7 @@ const SESSION: &str = "fake-session";
 #[derive(Default)]
 struct Seen {
     prompts: Vec<Value>,
+    system_prompts: Vec<Option<wire::SystemPrompt>>,
     config: Vec<(String, String)>,
     modes: Vec<String>,
     cancels: usize,
@@ -44,6 +45,7 @@ struct Seen {
 struct Fake {
     seen: Mutex<Seen>,
     cancelled: Notify,
+    native_system_prompt: bool,
 }
 
 fn options(model: &str, effort: &str) -> Vec<wire::SessionConfigOption> {
@@ -246,7 +248,9 @@ async fn scenario(fake: Arc<Fake>, cx: AgentCx, text: String) -> wire::StopReaso
 async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
     let (read, write) = tokio::io::split(stream);
     let state = Arc::new(Mutex::new(options("fast", "low")));
-    let (f1, f2, f3, f4, f5, f6, f7) = (
+    let native_system_prompt = fake.native_system_prompt;
+    let (f1, f2, f3, f4, f5, f6, f7, new_session) = (
+        Arc::clone(&fake),
         Arc::clone(&fake),
         Arc::clone(&fake),
         Arc::clone(&fake),
@@ -260,7 +264,7 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
         .v1()
         .name("fake-agent")
         .on_receive_request(
-            async |request: wire::InitializeRequest, responder, _cx| {
+            async move |request: wire::InitializeRequest, responder, _cx| {
                 assert!(request.client_capabilities.fs.read_text_file);
                 assert!(!request.client_capabilities.terminal);
                 assert!(
@@ -277,7 +281,8 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
                         "agentCapabilities": {
                             "loadSession": true,
                             "promptCapabilities": { "image": true },
-                            "sessionCapabilities": { "resume": {}, "close": {}, "list": {} }
+                            "sessionCapabilities": { "resume": {}, "close": {}, "list": {},
+                                "systemPrompt": native_system_prompt.then(|| json!({})) }
                         }
                     }))
                     .unwrap(),
@@ -288,6 +293,7 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
         .on_receive_request(
             async move |request: wire::NewSessionRequest, responder, _cx| {
                 assert!(request.mcp_servers.is_empty());
+                new_session.seen.lock().unwrap().system_prompts.push(request.system_prompt);
                 let options = s1.lock().unwrap().clone();
                 responder.respond(
                     wire::NewSessionResponse::new(SESSION)
@@ -995,6 +1001,38 @@ async fn files_are_served_within_the_session_folder() {
     );
     session.close().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn advertised_system_prompt_keeps_instructions_out_of_the_user_message() {
+    let fake = Arc::new(Fake {
+        native_system_prompt: true,
+        ..Default::default()
+    });
+    let provider = provider(&fake);
+    let live = provider
+        .start_session(spec(session::Settings {
+            append_system_prompt: Some("Host instructions".into()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let mut events = live.subscribe();
+    live.send(turn::Input::text("hello")).await.unwrap();
+    turn_events(&mut events).await;
+    {
+        let seen = fake.seen.lock().unwrap();
+        let system_prompt = serde_json::to_string(&seen.system_prompts[0]).unwrap();
+        assert!(
+            system_prompt.contains("Host instructions"),
+            "{system_prompt}"
+        );
+        assert_eq!(
+            seen.prompts[0],
+            json!([{ "type": "text", "text": "hello" }])
+        );
+    }
+    live.close().await.unwrap();
 }
 
 #[tokio::test]
