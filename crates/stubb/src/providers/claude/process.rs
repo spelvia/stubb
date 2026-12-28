@@ -414,16 +414,7 @@ impl ClaudeProcess {
         turn_id: &str,
         input: &crate::turn::Input,
     ) -> Result<()> {
-        // Images go first, as Anthropic advises; each is read before the
-        // turn is announced, so an unreadable one fails cleanly.
-        let mut content = Vec::with_capacity(input.images.len() + 1);
-        for image in &input.images {
-            content.push(json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": image.mime_type, "data": image.base64().await? },
-            }));
-        }
-        content.push(json!({ "type": "text", "text": input.text }));
+        let content = encode_user_content(input).await?;
         self.shared
             .observation
             .turn_started_with(turn_id, crate::turn::user_content(input));
@@ -446,6 +437,24 @@ impl ClaudeProcess {
         sent
     }
 
+    pub(super) async fn steer_user(
+        &self,
+        session_id: &str,
+        input: &crate::turn::Input,
+    ) -> Result<()> {
+        let content = encode_user_content(input).await?;
+        self.shared
+            .write(&json!({
+                "type": "user",
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "session_id": session_id,
+                "parent_tool_use_id": null,
+                "priority": "now",
+                "message": { "role": "user", "content": content },
+            }))
+            .await
+    }
+
     /// Closes stdin and waits briefly for a clean exit before killing.
     /// Subscribers learn that the client closed the session.
     pub(super) async fn close(&self) {
@@ -463,6 +472,19 @@ impl ClaudeProcess {
             let _ = child.kill().await;
         }
     }
+}
+
+async fn encode_user_content(input: &crate::turn::Input) -> Result<Vec<Value>> {
+    // Images go first, as Anthropic advises.
+    let mut content = Vec::with_capacity(input.images.len() + 1);
+    for image in &input.images {
+        content.push(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": image.mime_type, "data": image.base64().await? },
+        }));
+    }
+    content.push(json!({ "type": "text", "text": input.text }));
+    Ok(content)
 }
 
 impl Drop for ClaudeProcess {
@@ -906,6 +928,7 @@ async fn read_loop(shared: Arc<Shared>, stdout: ChildStdout) {
 #[cfg(all(test, unix))]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -920,7 +943,7 @@ mod tests {
 
     struct Fake {
         folder: PathBuf,
-        process: ClaudeProcess,
+        process: Arc<ClaudeProcess>,
         events: broadcast::Receiver<Event>,
     }
 
@@ -928,6 +951,13 @@ mod tests {
         /// A `claude` that sends `PROMPT`, then `after_prompt`, and writes
         /// the next line it reads to `reply` in the folder.
         fn start(after_prompt: &str, forward_requests: bool) -> Self {
+            Self::capture_reply(
+                &format!("printf '%s\\n' '{PROMPT}'\n{after_prompt}"),
+                forward_requests,
+            )
+        }
+
+        fn capture_reply(before_reply: &str, forward_requests: bool) -> Self {
             let folder =
                 std::env::temp_dir().join(format!("stubb-request-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&folder).unwrap();
@@ -935,7 +965,7 @@ mod tests {
             crate::process::write_executable(
                 &executable,
                 &format!(
-                    "#!/bin/sh\nprintf '%s\\n' '{PROMPT}'\n{after_prompt}\nIFS= read -r reply\nprintf '%s' \"$reply\" > \"$(dirname \"$0\")/reply\"\nIFS= read -r unexpected\n"
+                    "#!/bin/sh\n{before_reply}\nIFS= read -r reply\nprintf '%s' \"$reply\" > \"$(dirname \"$0\")/reply\"\nIFS= read -r unexpected\n"
                 ),
             );
             let environment = Environment::inherit();
@@ -958,7 +988,7 @@ mod tests {
             let events = process.subscribe();
             Self {
                 folder,
-                process,
+                process: Arc::new(process),
                 events,
             }
         }
@@ -982,6 +1012,54 @@ mod tests {
             }
             panic!("the fake claude received no reply");
         }
+    }
+
+    #[tokio::test]
+    async fn steering_writes_an_immediate_user_message_without_starting_a_turn() {
+        use crate::session::Driver;
+        use crate::turn::Input;
+
+        let mut fake = Fake::capture_reply("IFS= read -r initial", false);
+        let driver = super::super::driver::ClaudeSession {
+            process: Arc::clone(&fake.process),
+            session_id: "session-1".into(),
+            request_timeout: Duration::from_secs(5),
+        };
+        let receipt = driver.send(Input::text("Start work")).await.unwrap();
+        assert!(matches!(fake.next().await, Event::Status { .. }));
+        assert!(matches!(
+            fake.next().await,
+            Event::TurnStart { turn_id } if turn_id == receipt.turn_id
+        ));
+
+        let mut events = driver.subscribe();
+        driver
+            .steer(&receipt.turn_id, Input::text("Use the existing design"))
+            .await
+            .unwrap();
+
+        let frame = fake.reply().await;
+        let uuid = frame["uuid"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(uuid).is_ok());
+        assert_ne!(uuid, receipt.turn_id);
+        assert_eq!(
+            frame,
+            json!({
+                "type": "user",
+                "uuid": uuid,
+                "session_id": "session-1",
+                "parent_tool_use_id": null,
+                "priority": "now",
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "text", "text": "Use the existing design" }],
+                },
+            })
+        );
+        assert_eq!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
     }
 
     #[tokio::test]
