@@ -68,6 +68,7 @@ pub struct AcpProvider {
     config: AcpConfig,
     id: &'static str,
     connector: Connector,
+    client_file_system: bool,
     /// Live session connections, so `shutdown` can stop them.
     live: Mutex<HashMap<String, Weak<Connection>>>,
     /// Folders of sessions started or found here, to resume them.
@@ -90,10 +91,19 @@ impl AcpProvider {
             id: intern(&config.id),
             config,
             connector,
+            client_file_system: true,
             live: Mutex::new(HashMap::new()),
             folders: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(None),
         }
+    }
+
+    /// Refuses file reads and writes by the agent through the ACP client.
+    /// This does not change the agent process's own filesystem permissions.
+    #[must_use]
+    pub fn without_client_file_system(mut self) -> Self {
+        self.client_file_system = false;
+        self
     }
 
     pub fn config(&self) -> &AcpConfig {
@@ -111,6 +121,7 @@ impl AcpProvider {
             cwd,
             self.config.startup_timeout,
             self.config.auth_method.as_deref(),
+            self.client_file_system,
         )
         .await?;
         *self.capabilities.lock().expect("capabilities lock") =
