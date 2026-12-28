@@ -51,6 +51,7 @@ pub(super) enum Conversation<'a> {
 
 pub(super) struct Launch<'a> {
     pub executable: &'a Path,
+    pub args: &'a [String],
     pub cwd: &'a Path,
     pub config_dir: Option<&'a Path>,
     pub environment: &'a Environment,
@@ -124,6 +125,7 @@ impl ClaudeProcess {
 
     pub(super) fn spawn(launch: &Launch<'_>) -> Result<Self> {
         let mut command = Command::new(launch.executable);
+        command.args(launch.args);
         command
             .args([
                 "--output-format",
@@ -941,6 +943,7 @@ mod tests {
             let environment = Environment::inherit();
             let process = ClaudeProcess::spawn(&Launch {
                 executable: &executable,
+                args: &[],
                 cwd: &folder,
                 config_dir: None,
                 environment: &environment,
@@ -985,18 +988,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_appended_system_prompt_is_passed_as_its_own_argument() {
+    async fn launch_preserves_host_arguments_cwd_and_system_prompt() {
         let folder = std::env::temp_dir().join(format!("stubb-append-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
         let executable = folder.join("claude");
         crate::process::write_executable(
             &executable,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\nIFS= read -r line\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > \"$(dirname \"$0\")/args\"\nIFS= read -r line\n",
         );
         let environment = Environment::inherit();
         let prompt = "You run inside Ahab.\nUse `ahab tasks`.";
         let process = ClaudeProcess::spawn(&Launch {
             executable: &executable,
+            args: &["--wrapper-option".into()],
             cwd: &folder,
             config_dir: None,
             environment: &environment,
@@ -1022,6 +1026,10 @@ mod tests {
         }
         process.close().await;
         let _ = std::fs::remove_dir_all(&folder);
+        assert!(
+            args.starts_with(&format!("{}\n--wrapper-option\n", folder.display())),
+            "{args}"
+        );
         assert!(
             args.contains("--append-system-prompt\nYou run inside Ahab.\nUse `ahab tasks`.\n"),
             "{args}"
