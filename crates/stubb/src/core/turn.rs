@@ -330,6 +330,15 @@ pub struct Input {
     /// receive their bytes; Codex reads them from their paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
+    /// Recordings, for ACP agents that accept them. Other agents report
+    /// them as [`crate::Error::Unsupported`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<Audio>,
+    /// Files the message is about, for ACP agents: their contents, when the
+    /// agent accepts them, or a link to each. For other agents, name the
+    /// files in the text; they report these as [`crate::Error::Unsupported`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<File>,
 }
 
 impl Input {
@@ -337,7 +346,36 @@ impl Input {
         Self {
             text: text.into(),
             images: Vec::new(),
+            audio: Vec::new(),
+            files: Vec::new(),
         }
+    }
+
+    /// Adds recordings to the message.
+    #[must_use]
+    pub fn with_audio(mut self, audio: Vec<Audio>) -> Self {
+        self.audio = audio;
+        self
+    }
+
+    /// Adds files to the message.
+    #[must_use]
+    pub fn with_files(mut self, files: Vec<File>) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// Refuses audio and files, for providers that cannot pass them on.
+    #[cfg(any(feature = "claude", feature = "codex", feature = "pi"))]
+    pub(crate) fn refuse_attachments(&self) -> crate::Result<()> {
+        let operation = if !self.audio.is_empty() {
+            "audio_input"
+        } else if !self.files.is_empty() {
+            "file_input"
+        } else {
+            return Ok(());
+        };
+        Err(crate::Error::Unsupported { operation })
     }
 
     /// Adds images to the message.
@@ -356,6 +394,53 @@ pub struct Image {
     pub path: std::path::PathBuf,
     /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
     pub mime_type: String,
+}
+
+/// An audio file for an [`Input`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Audio {
+    /// An absolute path on the agent's machine.
+    pub path: PathBuf,
+    /// Such as `audio/wav` or `audio/mpeg`.
+    pub mime_type: String,
+}
+
+impl Audio {
+    pub fn new(path: impl Into<PathBuf>, mime_type: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            mime_type: mime_type.into(),
+        }
+    }
+}
+
+/// A file of any kind for an [`Input`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct File {
+    /// An absolute path on the agent's machine.
+    pub path: PathBuf,
+    /// Its type, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+impl File {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            mime_type: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_mime_type(mut self, mime_type: impl Into<String>) -> Self {
+        self.mime_type = Some(mime_type.into());
+        self
+    }
 }
 
 impl Image {
@@ -380,7 +465,8 @@ impl Image {
     }
 }
 
-/// How a user message with images is recorded: the images, then the text.
+/// How a user message with attachments is recorded: the images, the other
+/// attachments, then the text.
 pub(crate) fn user_content(input: &Input) -> Vec<UserContent> {
     input
         .images
@@ -388,6 +474,12 @@ pub(crate) fn user_content(input: &Input) -> Vec<UserContent> {
         .map(|image| UserContent::Image {
             source: image.path.display().to_string(),
         })
+        .chain(input.audio.iter().map(|_| UserContent::Other {
+            kind: "audio".to_owned(),
+        }))
+        .chain(input.files.iter().map(|_| UserContent::Other {
+            kind: "file".to_owned(),
+        }))
         .chain([UserContent::Text {
             text: input.text.clone(),
         }])

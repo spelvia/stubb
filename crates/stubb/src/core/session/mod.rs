@@ -18,7 +18,7 @@ mod driver;
 mod event;
 
 pub use driver::Driver;
-pub use event::{CloseReason, EVENT_FORMAT, Event};
+pub use event::{CloseReason, EVENT_FORMAT, Event, NoticeSeverity};
 
 /// A skill available to this session. Pass its opaque id to [`Session::invoke_skill`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +180,21 @@ impl Session {
         self.driver.set_mode(mode_id).await
     }
 
+    /// Every setting the agent offers for this session, including its model,
+    /// effort and mode when it has them. Only ACP agents describe theirs;
+    /// other sessions report the operation unsupported.
+    pub fn options(&self) -> Result<Vec<ConfigOption>> {
+        self.driver.options()
+    }
+
+    /// Changes one of the session's [`options`](Session::options), from now
+    /// on. An unknown option, or a value it does not offer, is
+    /// [`crate::Error::InvalidSetting`]. Changing one option can change the
+    /// others, so read them again afterwards.
+    pub async fn set_option(&self, id: &str, value: OptionValue) -> Result<()> {
+        self.driver.set_option(id, value).await
+    }
+
     /// Discover prompts from the MCP servers connected through this provider.
     pub async fn mcp_prompts(&self) -> Result<Vec<crate::mcp::Prompt>> {
         self.driver.mcp_prompts().await
@@ -336,6 +351,25 @@ pub struct Settings {
     /// once, as a leading text block of its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
+    /// MCP servers the agent connects to for this session, besides those it
+    /// is configured with itself. Only ACP agents are given them; for other
+    /// providers they are [`crate::Error::Unsupported`], as is a transport
+    /// the agent does not accept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<crate::mcp::Server>,
+}
+
+impl Settings {
+    /// Refuses MCP servers, for providers that cannot pass them on.
+    #[cfg(any(feature = "claude", feature = "codex", feature = "pi"))]
+    pub(crate) fn refuse_mcp_servers(&self) -> Result<()> {
+        if self.mcp_servers.is_empty() {
+            return Ok(());
+        }
+        Err(crate::Error::Unsupported {
+            operation: "mcp_servers",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -385,6 +419,71 @@ pub struct Mode {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+}
+
+/// One of an agent's own settings for a session, from [`Session::options`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ConfigOption {
+    /// Pass this to [`Session::set_option`].
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// What the option is about, such as `model`, `thought_level` or `mode`,
+    /// when the agent says.
+    pub category: Option<String>,
+    pub kind: OptionKind,
+}
+
+/// What a [`ConfigOption`] can be set to, and what it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum OptionKind {
+    /// One of several values.
+    Select {
+        current: String,
+        choices: Vec<OptionChoice>,
+    },
+    /// On or off.
+    Boolean { current: bool },
+}
+
+/// One value of an [`OptionKind::Select`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct OptionChoice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// A new value for a [`ConfigOption`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    /// For an [`OptionKind::Boolean`].
+    Boolean(bool),
+    /// An [`OptionChoice::value`], for an [`OptionKind::Select`].
+    Choice(String),
+}
+
+impl From<bool> for OptionValue {
+    fn from(value: bool) -> Self {
+        Self::Boolean(value)
+    }
+}
+
+impl From<&str> for OptionValue {
+    fn from(value: &str) -> Self {
+        Self::Choice(value.to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -452,6 +551,7 @@ mod tests {
             } }),
             json!({ "type": "raw", "name": "x", "payload": { "a": 1 } }),
             json!({ "type": "title", "title": "Fix the login bug" }),
+            json!({ "type": "notice", "severity": "warning", "title": "Low credit", "description": null }),
         ];
         for json in stored {
             let event: Event = serde_json::from_value(json.clone()).unwrap();

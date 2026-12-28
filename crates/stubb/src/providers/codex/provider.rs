@@ -363,6 +363,7 @@ impl Codex {
         settings: &session::Settings,
         new_thread: bool,
     ) -> Result<ThreadSettingsParams> {
+        settings.refuse_mcp_servers()?;
         let permissions = match &settings.permissions {
             None => None,
             Some(configuration) if configuration.is::<Permissions>() => {
@@ -682,6 +683,7 @@ fn build_catalog(user_agent: Option<String>, models: Vec<types::Model>) -> Catal
             user_agent,
         },
         models: models.into_iter().map(model_info).collect(),
+        modes: None,
     }
 }
 

@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 pub struct Catalog {
     pub provider: ProviderInfo,
     pub models: Vec<Model>,
+    /// The agent's named modes and the one a new session starts in, for
+    /// agents that report them (ACP). Pick one with
+    /// [`Session::set_mode`](crate::Session::set_mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<crate::session::Modes>,
 }
 
 /// Identity of the provider installation that produced a catalog.

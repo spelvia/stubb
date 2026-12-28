@@ -53,6 +53,15 @@ pub enum Error {
     #[error("no turn {id} in session {session_id}")]
     TurnNotFound { session_id: String, id: String },
 
+    /// A file or recording given with [`crate::turn::Input`] could not be
+    /// read.
+    #[error("could not read file {path}: {source}")]
+    FileUnreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     /// An image given with [`crate::turn::Input`] could not be read.
     #[error("could not read image {path}: {source}")]
     ImageUnreadable {
@@ -106,6 +115,7 @@ impl Error {
             Self::InvalidSetting { .. } => "invalid_setting",
             Self::SessionNotFound { .. } => "session_not_found",
             Self::TurnNotFound { .. } => "turn_not_found",
+            Self::FileUnreadable { .. } => "file_unreadable",
             Self::ImageUnreadable { .. } => "image_unreadable",
             Self::Unsupported { .. } => "unsupported",
             Self::AgentNotFound { .. } => "agent_not_found",

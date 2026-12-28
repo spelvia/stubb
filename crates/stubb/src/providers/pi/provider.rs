@@ -127,6 +127,7 @@ impl Pi {
                 .flatten()
                 .map(|model| catalog_model(model, default.as_deref(), default_level))
                 .collect(),
+            modes: None,
         })
     }
 
@@ -302,6 +303,7 @@ impl Pi {
         settings: session::Settings,
         restored: bool,
     ) -> Result<Session> {
+        settings.refuse_mcp_servers()?;
         if settings.fast_mode == Some(true) {
             return Err(Error::InvalidSetting {
                 setting: "fast_mode",

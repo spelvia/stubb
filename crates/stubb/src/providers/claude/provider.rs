@@ -187,6 +187,7 @@ impl Claude {
                 .flatten()
                 .map(|model| catalog_model(model, &fast_note))
                 .collect(),
+            modes: None,
         };
         *self.catalog.lock().expect("catalog lock") = Some(catalog.clone());
         Ok(catalog)
@@ -515,6 +516,7 @@ impl Claude {
     /// not listed are passed through, since Claude accepts full model ids;
     /// their effort is then not checked.
     async fn validate(&self, settings: &session::Settings) -> Result<()> {
+        settings.refuse_mcp_servers()?;
         if let Some(configuration) = &settings.permissions
             && configuration.get::<Permissions>()?.is_none()
         {

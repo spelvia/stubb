@@ -82,6 +82,28 @@ pub struct Capabilities {
     pub close_session: bool,
     /// Prompts may contain images.
     pub image_prompts: bool,
+    /// Prompts may contain audio.
+    #[serde(default)]
+    pub audio_prompts: bool,
+    /// Prompts may contain the contents of files, rather than links to them.
+    #[serde(default)]
+    pub embedded_context: bool,
+    /// `session/fork`: stored sessions can be copied.
+    #[serde(default)]
+    pub fork_session: bool,
+    /// `session/delete`.
+    #[serde(default)]
+    pub delete_session: bool,
+    /// Sessions may be given MCP servers over streamable HTTP. Programs
+    /// always may.
+    #[serde(default)]
+    pub mcp_http: bool,
+    /// Sessions may be given MCP servers over server-sent events.
+    #[serde(default)]
+    pub mcp_sse: bool,
+    /// `logout`.
+    #[serde(default)]
+    pub logout: bool,
 }
 
 /// Probes the agent `launch` starts. With `initialize`, the agent is
@@ -119,7 +141,7 @@ pub async fn probe(
     let cwd = std::env::temp_dir();
     let opened = tokio::time::timeout(
         timeout,
-        Connection::open(&connector, &cwd, timeout, None, true),
+        Connection::open(&connector, &cwd, timeout, None, true, None),
     )
     .await
     .unwrap_or(Err(crate::Error::Timeout(timeout)));
@@ -153,6 +175,13 @@ fn fill(report: &mut Report, init: &wire::InitializeResponse) {
         list_sessions: sessions.list.is_some(),
         close_session: sessions.close.is_some(),
         image_prompts: capabilities.prompt_capabilities.image,
+        audio_prompts: capabilities.prompt_capabilities.audio,
+        embedded_context: capabilities.prompt_capabilities.embedded_context,
+        fork_session: sessions.fork.is_some(),
+        delete_session: sessions.delete.is_some(),
+        mcp_http: capabilities.mcp_capabilities.http,
+        mcp_sse: capabilities.mcp_capabilities.sse,
+        logout: capabilities.auth.logout.is_some(),
     });
 }
 

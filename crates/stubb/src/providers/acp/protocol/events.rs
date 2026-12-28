@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema as wire;
 use serde_json::Value;
 
+use super::terminal::{Snapshot, Terminals};
 use crate::core::runtime::files::now;
 use crate::session;
 use crate::turn::{self, Delta, FileChange, FileChangeKind, Item, ToolDetail, ToolStatus};
@@ -45,8 +47,19 @@ struct Tool {
     locations: Vec<wire::ToolCallLocation>,
     raw_input: Option<Value>,
     raw_output: Option<Value>,
+    /// The terminal it last showed, also after an update replaced its
+    /// content.
+    terminal: Option<String>,
     started: Option<Instant>,
     ended: bool,
+}
+
+/// A terminal whose output belongs to a tool call.
+#[derive(Debug)]
+pub(in crate::providers::acp) struct Link {
+    pub(in crate::providers::acp) terminal_id: String,
+    pub(in crate::providers::acp) turn_id: String,
+    pub(in crate::providers::acp) item_id: String,
 }
 
 /// One prompt turn being mapped.
@@ -61,6 +74,9 @@ pub(in crate::providers::acp) struct Turn {
     tools: HashMap<String, Tool>,
     /// Tool calls whose permission request was refused.
     declined: Vec<String>,
+    /// The commands Stubb runs for the agent; none in a stored turn.
+    terminals: Option<Arc<Terminals>>,
+    links: Vec<Link>,
 }
 
 impl Turn {
@@ -73,7 +89,20 @@ impl Turn {
             open: None,
             tools: HashMap::new(),
             declined: Vec::new(),
+            terminals: None,
+            links: Vec::new(),
         }
+    }
+
+    pub(in crate::providers::acp) fn with_terminals(mut self, terminals: Arc<Terminals>) -> Self {
+        self.terminals = Some(terminals);
+        self
+    }
+
+    /// Terminals tool calls showed since the last call, to stream once the
+    /// events that announce the tool calls were reported.
+    pub(in crate::providers::acp) fn take_links(&mut self) -> Vec<Link> {
+        std::mem::take(&mut self.links)
     }
 
     /// Notes that the tool call's permission was refused, so it ends as
@@ -112,6 +141,7 @@ impl Turn {
                     locations: call.locations.clone(),
                     raw_input: call.raw_input.clone(),
                     raw_output: call.raw_output.clone(),
+                    terminal: None,
                     started: Some(Instant::now()),
                     ended: false,
                 };
@@ -249,6 +279,29 @@ impl Turn {
         }
         let status = tool_status(tool.status.as_ref(), declined);
         let finished = status != ToolStatus::InProgress;
+        let shown = tool.content.iter().rev().find_map(|content| match content {
+            wire::ToolCallContent::Terminal(terminal) => Some(terminal.terminal_id.0.to_string()),
+            _ => None,
+        });
+        if let Some(shown) = shown
+            && tool.terminal.as_ref() != Some(&shown)
+        {
+            tool.terminal = Some(shown.clone());
+            self.links.push(Link {
+                terminal_id: shown,
+                turn_id: self.id.clone(),
+                item_id: id.to_owned(),
+            });
+        }
+        let terminal = if finished {
+            self.links.retain(|link| link.item_id != id);
+            tool.terminal
+                .as_deref()
+                .zip(self.terminals.as_deref())
+                .and_then(|(id, terminals)| terminals.finish(id))
+        } else {
+            None
+        };
         let item = Item::ToolCall(turn::ToolCall {
             id: id.to_owned(),
             status,
@@ -256,7 +309,7 @@ impl Turn {
                 .started
                 .filter(|_| finished)
                 .map(|started| i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)),
-            detail: detail(tool),
+            detail: detail(tool, terminal),
         });
         if start {
             events.push(session::Event::ItemStart {
@@ -379,6 +432,19 @@ pub(in crate::providers::acp) fn context_usage(usage: &wire::UsageUpdate) -> tur
     }
 }
 
+pub(in crate::providers::acp) fn notice(notice: &wire::Notice) -> session::Event {
+    session::Event::Notice {
+        severity: match &notice.severity {
+            wire::NoticeSeverity::Info => session::NoticeSeverity::Info,
+            wire::NoticeSeverity::Warning => session::NoticeSeverity::Warning,
+            wire::NoticeSeverity::Error => session::NoticeSeverity::Error,
+            _ => session::NoticeSeverity::Unknown,
+        },
+        title: notice.title.clone(),
+        description: notice.description.clone(),
+    }
+}
+
 /// A plan as a Markdown checklist.
 fn plan_text(plan: &wire::Plan) -> String {
     plan.entries
@@ -421,7 +487,7 @@ fn output_text(tool: &Tool) -> Option<String> {
     })
 }
 
-fn detail(tool: &Tool) -> ToolDetail {
+fn detail(tool: &Tool, terminal: Option<Snapshot>) -> ToolDetail {
     let diffs: Vec<&wire::Diff> = tool
         .content
         .iter()
@@ -436,6 +502,19 @@ fn detail(tool: &Tool) -> ToolDetail {
         };
     }
     let input = tool.raw_input.clone().unwrap_or(Value::Null);
+    if let Some(terminal) = terminal {
+        return ToolDetail::Command {
+            command: input
+                .get("command")
+                .and_then(Value::as_str)
+                .map_or(terminal.command, str::to_owned),
+            cwd: Some(terminal.cwd),
+            output: Some(terminal.output)
+                .filter(|output| !output.is_empty())
+                .or_else(|| output_text(tool)),
+            exit_code: terminal.exit_code,
+        };
+    }
     if tool.kind == Some(wire::ToolKind::Execute) {
         let command = match input.get("command") {
             Some(Value::String(command)) => command.clone(),

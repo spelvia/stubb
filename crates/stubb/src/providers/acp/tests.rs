@@ -10,6 +10,10 @@
 //! - `wait`: a chunk, then waits for `session/cancel` and stops `cancelled`.
 //! - `read <path>`: reads the file through the client and repeats it.
 //! - `write <path>`: writes `written` to the file through the client.
+//! - `terminal`: runs a command in a terminal of the client and shows it in a
+//!   tool call.
+//! - `notice`: a warning for the user.
+//! - `/review …`: one of its slash commands, repeated as a message.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -39,6 +43,11 @@ struct Seen {
     closes: usize,
     resumes: Vec<(String, String)>,
     mcp_servers: Vec<Vec<wire::McpServer>>,
+    loads: usize,
+    terminal: bool,
+    forks: Vec<String>,
+    deletes: Vec<String>,
+    logouts: usize,
 }
 
 #[derive(Default)]
@@ -46,6 +55,10 @@ struct Fake {
     ephemeral: bool,
     seen: Mutex<Seen>,
     cancelled: Notify,
+    /// Offers only what every agent must.
+    minimal: bool,
+    /// Reports slash commands shortly after the session starts.
+    commands: bool,
 }
 
 fn options(model: &str, effort: &str) -> Vec<wire::SessionConfigOption> {
@@ -62,7 +75,8 @@ fn options(model: &str, effort: &str) -> Vec<wire::SessionConfigOption> {
             "id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
             "currentValue": effort,
             "options": [ { "value": "low", "name": "Low" }, { "value": "high", "name": "High" } ]
-        }
+        },
+        { "id": "web", "name": "Web search", "type": "boolean", "currentValue": false }
     ]))
     .unwrap()
 }
@@ -216,6 +230,54 @@ async fn scenario(fake: Arc<Fake>, cx: AgentCx, text: String) -> wire::StopReaso
             );
             wire::StopReason::EndTurn
         }
+        ["terminal"] => {
+            let mut request = wire::CreateTerminalRequest::new(
+                SESSION,
+                "printf one; until test -e go; do sleep 0.01; done; printf two; exit 4",
+            );
+            request.output_byte_limit = Some(1000);
+            let id = match cx.send_request(request).block_task().await {
+                Ok(response) => response.terminal_id,
+                Err(error) => {
+                    notify(&cx, chunk("agent_message_chunk", &error.message));
+                    return wire::StopReason::EndTurn;
+                }
+            };
+            notify(
+                &cx,
+                update(json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "run-1", "title": "Run", "kind": "execute",
+                    "status": "in_progress", "content": [ { "type": "terminal", "terminalId": id } ]
+                })),
+            );
+            let exit = wire::WaitForTerminalExitRequest::new(SESSION, id.clone());
+            let exit = cx.send_request(exit).block_task().await.unwrap();
+            let output = wire::TerminalOutputRequest::new(SESSION, id.clone());
+            let output = cx.send_request(output).block_task().await.unwrap();
+            let release = wire::ReleaseTerminalRequest::new(SESSION, id);
+            cx.send_request(release).block_task().await.unwrap();
+            notify(
+                &cx,
+                update(
+                    json!({ "sessionUpdate": "tool_call_update", "toolCallId": "run-1", "status": "failed" }),
+                ),
+            );
+            let seen = format!("{} {:?}", output.output, exit.exit_status.exit_code);
+            notify(&cx, chunk("agent_message_chunk", &seen));
+            wire::StopReason::EndTurn
+        }
+        ["notice"] => {
+            notify(
+                &cx,
+                update(json!({ "sessionUpdate": "notice", "severity": "warning",
+                    "title": "Low credit", "description": "Top up soon" })),
+            );
+            wire::StopReason::EndTurn
+        }
+        ["/review", ..] => {
+            notify(&cx, chunk("agent_message_chunk", &text));
+            wire::StopReason::EndTurn
+        }
         ["wait"] => {
             let cancelled = fake.cancelled.notified();
             notify(&cx, chunk("agent_message_chunk", "Working"));
@@ -258,6 +320,17 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
         Arc::clone(&fake),
         Arc::clone(&fake),
     );
+    let (g1, g2, g3, g4, g5, g6) = (
+        Arc::clone(&fake),
+        Arc::clone(&fake),
+        Arc::clone(&fake),
+        Arc::clone(&fake),
+        Arc::clone(&fake),
+        Arc::clone(&fake),
+    );
+    // Like Vibe, it only forks a session this process has open.
+    let open = Arc::new(Mutex::new(false));
+    let (o1, o2, o3) = (Arc::clone(&open), Arc::clone(&open), Arc::clone(&open));
     let (s1, s2, s3) = (Arc::clone(&state), Arc::clone(&state), Arc::clone(&state));
     let restore = !fake.ephemeral;
     let _ = Agent
@@ -266,23 +339,29 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
         .on_receive_request(
             async move |request: wire::InitializeRequest, responder, _cx| {
                 assert!(request.client_capabilities.fs.read_text_file);
-                assert!(!request.client_capabilities.terminal);
-                assert!(
-                    request
-                        .client_capabilities
-                        .session
-                        .is_some_and(|session| session.compaction.is_some())
-                );
+                g1.seen.lock().unwrap().terminal = request.client_capabilities.terminal;
+                let session = request.client_capabilities.session.unwrap();
+                assert!(session.compaction.is_some() && session.notices.is_some());
+                assert!(session.config_options.unwrap().boolean.is_some());
+                let capabilities = if g1.minimal {
+                    json!({})
+                } else {
+                    json!({
+                        "loadSession": restore,
+                        "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
+                        "mcpCapabilities": { "http": true },
+                        "auth": { "logout": {} },
+                        "sessionCapabilities": {
+                            "resume": restore.then(|| json!({})), "close": {}, "list": {}, "fork": {}, "delete": {}
+                        }
+                    })
+                };
                 responder.respond(
                     serde_json::from_value(json!({
                         "protocolVersion": 1,
                         "agentInfo": { "name": "fake-agent", "title": "Fake", "version": "1.2.3" },
                         "authMethods": [ { "id": "login", "name": "Log in", "description": "Opens a browser" } ],
-                        "agentCapabilities": {
-                            "loadSession": restore,
-                            "promptCapabilities": { "image": true },
-                            "sessionCapabilities": { "resume": restore.then(|| json!({})), "close": {}, "list": {} }
-                        }
+                        "agentCapabilities": capabilities
                     }))
                     .unwrap(),
                 )
@@ -290,8 +369,20 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
             sdk::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: wire::NewSessionRequest, responder, _cx| {
+            async move |request: wire::NewSessionRequest, responder, cx: AgentCx| {
                 new_session.seen.lock().unwrap().mcp_servers.push(request.mcp_servers);
+                if g2.commands {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        notify(
+                            &cx,
+                            update(json!({ "sessionUpdate": "available_commands_update", "availableCommands": [
+                                { "name": "review", "description": "Reviews changes", "input": { "hint": "what" } },
+                                { "name": "/compact", "description": "Compacts" }
+                            ] })),
+                        );
+                    });
+                }
                 let options = s1.lock().unwrap().clone();
                 responder.respond(
                     wire::NewSessionResponse::new(SESSION)
@@ -314,12 +405,65 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
                     request.cwd.display().to_string(),
                 ));
                 f1.seen.lock().unwrap().mcp_servers.push(request.mcp_servers);
+                *o1.lock().unwrap() = true;
                 let options = s2.lock().unwrap().clone();
                 responder.respond(
                     wire::ResumeSessionResponse::new()
                         .modes(modes())
                         .config_options(options),
                 )
+            },
+            sdk::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: wire::LoadSessionRequest, responder, cx: AgentCx| {
+                if &*request.session_id.0 != SESSION {
+                    return responder.respond_with_error(sdk::Error::new(
+                        sdk::ErrorCode::RESOURCE_NOT_FOUND,
+                        "no such session",
+                    ));
+                }
+                g3.seen.lock().unwrap().loads += 1;
+                *o2.lock().unwrap() = true;
+                notify(&cx, chunk("user_message_chunk", "First"));
+                notify(&cx, chunk("agent_thought_chunk", "Hm"));
+                notify(&cx, chunk("agent_message_chunk", "One"));
+                notify(&cx, chunk("user_message_chunk", "Second"));
+                notify(&cx, chunk("agent_message_chunk", "Two"));
+                notify(&cx, chunk("user_message_chunk", "Third"));
+                responder.respond(wire::LoadSessionResponse::new())
+            },
+            sdk::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: wire::ForkSessionRequest, responder, _cx| {
+                if !*o3.lock().unwrap() {
+                    return responder.respond_with_error(sdk::Error::invalid_params());
+                }
+                g4.seen
+                    .lock()
+                    .unwrap()
+                    .forks
+                    .push(request.session_id.0.to_string());
+                responder.respond(wire::ForkSessionResponse::new("fork-1"))
+            },
+            sdk::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: wire::DeleteSessionRequest, responder, _cx| {
+                g5.seen
+                    .lock()
+                    .unwrap()
+                    .deletes
+                    .push(request.session_id.0.to_string());
+                responder.respond(wire::DeleteSessionResponse::new())
+            },
+            sdk::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: wire::LogoutRequest, responder, _cx| {
+                g6.seen.lock().unwrap().logouts += 1;
+                responder.respond(wire::LogoutResponse::new())
             },
             sdk::on_receive_request!(),
         )
@@ -337,6 +481,7 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
             async move |request: wire::SetSessionConfigOptionRequest, responder, _cx| {
                 let value = match &request.value {
                     wire::SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
+                    wire::SessionConfigOptionValue::Boolean { value } => value.to_string(),
                     other => format!("{other:?}"),
                 };
                 f2.seen
@@ -362,6 +507,13 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
                 };
                 *options = match &*request.config_id.0 {
                     "model" => super::tests::options(&value, &effort),
+                    "web" => {
+                        let mut options = super::tests::options(&model, &effort);
+                        options[2].kind = wire::SessionConfigKind::Boolean(
+                            wire::SessionConfigBoolean::new(value == "true"),
+                        );
+                        options
+                    }
                     _ => super::tests::options(&model, &value),
                 };
                 responder.respond(wire::SetSessionConfigOptionResponse::new(options.clone()))
@@ -422,10 +574,14 @@ async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
 }
 
 fn provider(fake: &Arc<Fake>) -> AcpProvider {
-    provider_with_mcp(fake, Vec::new())
+    provider_with(fake, |_| {})
 }
 
 fn provider_with_mcp(fake: &Arc<Fake>, mcp_servers: Vec<wire::McpServer>) -> AcpProvider {
+    provider_with(fake, |config| config.mcp_servers = mcp_servers)
+}
+
+fn provider_with(fake: &Arc<Fake>, configure: impl FnOnce(&mut AcpConfig)) -> AcpProvider {
     let fake = Arc::clone(fake);
     let connector = Connector::Memory(Arc::new(move || {
         let (client, agent) = tokio::io::duplex(64 * 1024);
@@ -435,7 +591,7 @@ fn provider_with_mcp(fake: &Arc<Fake>, mcp_servers: Vec<wire::McpServer>) -> Acp
     let mut config = AcpConfig::new("fake-acp", "Fake", Launch::new("fake-agent"));
     config.startup_timeout = Duration::from_secs(10);
     config.request_timeout = Duration::from_secs(10);
-    config.mcp_servers = mcp_servers;
+    configure(&mut config);
     AcpProvider::with_connector(config, connector)
 }
 
@@ -530,6 +686,10 @@ async fn the_catalog_comes_from_the_session_config_options() {
     assert_eq!(ids, ["fast", "smart"]);
     assert!(catalog.models[0].is_default);
     assert_eq!(catalog.models[0].efforts.len(), 2);
+    let modes = catalog.modes.unwrap();
+    assert_eq!(modes.current, "ask");
+    let ids: Vec<&str> = modes.available.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["ask", "code"]);
     assert_eq!(
         fake.seen.lock().unwrap().closes,
         1,
@@ -1109,12 +1269,6 @@ async fn stored_sessions_are_listed_and_resumed() {
         )
         .await;
     assert!(matches!(missing, Err(Error::SessionNotFound { .. })));
-    assert!(matches!(
-        provider.list_turns(SESSION, turn::Query::default()).await,
-        Err(Error::Unsupported {
-            operation: "list_turns"
-        })
-    ));
 }
 
 #[tokio::test]
@@ -1184,6 +1338,347 @@ async fn a_missing_program_is_reported() {
     .await;
     assert!(!report.installed());
     assert!(!report.initialized);
+}
+
+#[tokio::test]
+async fn slash_commands_are_skills() {
+    let fake = Arc::new(Fake {
+        commands: true,
+        ..Fake::default()
+    });
+    let session = provider(&fake)
+        .start_session(spec(session::Settings {
+            append_system_prompt: Some("Be kind.".into()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    // The agent reports them a moment after the session started.
+    let skills = session.skills().await.unwrap();
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(names, ["review", "compact"]);
+    assert_eq!(skills[0].description, "Reviews changes");
+    let mut events = session.subscribe();
+    session
+        .invoke_skill(&skills[0].id, turn::Input::text("the diff"))
+        .await
+        .unwrap();
+    turn_events(&mut events).await;
+    session.send(turn::Input::text("hello")).await.unwrap();
+    turn_events(&mut events).await;
+    let prompts = fake.seen.lock().unwrap().prompts.clone();
+    // The instructions would hide the command: they wait for the next prompt.
+    assert_eq!(
+        prompts[0],
+        json!([{ "type": "text", "text": "/review the diff" }])
+    );
+    assert_eq!(prompts[1].as_array().unwrap().len(), 2);
+    let unknown = session
+        .invoke_skill("missing", turn::Input::text(""))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), "invalid_setting");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_without_commands_has_no_skills() {
+    let fake = Arc::new(Fake::default());
+    let session = provider(&fake)
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    assert!(session.skills().await.unwrap().is_empty());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_servers_are_passed_to_the_agent() {
+    use crate::mcp::Server;
+    let fake = Arc::new(Fake::default());
+    let own = wire::McpServer::Stdio(wire::McpServerStdio::new("host", "/bin/false"));
+    let provider = provider_with_mcp(&fake, vec![own.clone()]);
+    let with = |servers: Vec<Server>| {
+        spec(session::Settings {
+            mcp_servers: servers,
+            ..Default::default()
+        })
+    };
+    let program = std::env::current_exe().unwrap();
+    let session = provider
+        .start_session(with(vec![
+            Server::stdio("files", &program, ["--stdio"]).with("KEY", "1"),
+            Server::http("web", "https://example.com/mcp").with("Authorization", "Bearer x"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&fake.seen.lock().unwrap().mcp_servers[0]).unwrap(),
+        json!([
+            own,
+            { "name": "files", "command": program, "args": ["--stdio"],
+                "env": [{ "name": "KEY", "value": "1" }] },
+            { "type": "http", "name": "web", "url": "https://example.com/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer x" }] },
+        ])
+    );
+    session.close().await.unwrap();
+    let refused = provider
+        .start_session(with(vec![Server::sse("old", "https://example.com/sse")]))
+        .await;
+    assert!(matches!(
+        refused,
+        Err(Error::Unsupported {
+            operation: "mcp_sse"
+        })
+    ));
+    let missing = provider
+        .start_session(with(vec![Server::stdio(
+            "gone",
+            "/nonexistent/mcp",
+            [""; 0],
+        )]))
+        .await;
+    assert!(matches!(missing, Err(Error::ExecutableNotFound { .. })));
+}
+
+#[tokio::test]
+async fn stored_turns_are_read_by_loading_the_session_once() {
+    let fake = Arc::new(Fake::default());
+    let provider = provider(&fake);
+    let query = |cursor: Option<String>| turn::Query {
+        limit: Some(2),
+        cursor,
+    };
+    let first = Provider::list_turns(&provider, SESSION, query(None))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = first.turns.iter().map(|turn| turn.id.as_str()).collect();
+    assert_eq!(ids, ["turn-1", "turn-2"]);
+    assert_eq!(first.turns[0].items.len(), 3);
+    let second = provider
+        .list_turns(SESSION, query(first.next_cursor))
+        .await
+        .unwrap();
+    assert_eq!(second.turns.len(), 1);
+    assert_eq!(second.turns[0].id, "turn-3");
+    assert_eq!(second.next_cursor, None);
+    let seen = |fake: &Fake| fake.seen.lock().unwrap().loads;
+    assert_eq!(seen(&fake), 1, "the second page needs no other load");
+    provider.list_turns(SESSION, query(None)).await.unwrap();
+    assert_eq!(seen(&fake), 2, "a new reading sees new turns");
+    assert!(Provider::capabilities(&provider).list_turns);
+    let missing = provider.list_turns("missing", query(None)).await;
+    assert!(matches!(missing, Err(Error::SessionNotFound { .. })));
+}
+
+#[tokio::test]
+async fn sessions_are_forked_whole_and_deleted() {
+    let fake = Arc::new(Fake::default());
+    let provider = provider(&fake);
+    let fork = provider
+        .fork_session(SESSION, session::Fork::default())
+        .await
+        .unwrap();
+    assert_eq!(fork.id, "fork-1");
+    assert_eq!(fork.cwd, Path::new("/work/project"));
+    assert_eq!(fake.seen.lock().unwrap().forks, [SESSION]);
+    let at_turn = session::Fork {
+        at_turn: Some("turn-1".into()),
+    };
+    let refused = provider.fork_session(SESSION, at_turn).await;
+    assert!(matches!(refused, Err(Error::Unsupported { .. })));
+    let capabilities = Provider::capabilities(&provider);
+    assert!(capabilities.fork_session && !capabilities.fork_at_turn);
+
+    Provider::delete_session(&provider, SESSION).await.unwrap();
+    assert_eq!(fake.seen.lock().unwrap().deletes, [SESSION]);
+    provider.logout().await.unwrap();
+    assert_eq!(fake.seen.lock().unwrap().logouts, 1);
+}
+
+#[tokio::test]
+async fn what_an_agent_does_not_offer_is_unsupported() {
+    let fake = Arc::new(Fake {
+        minimal: true,
+        ..Fake::default()
+    });
+    let provider = provider(&fake);
+    let session = provider
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    let audio =
+        turn::Input::text("hello").with_audio(vec![turn::Audio::new("/tmp/a.wav", "audio/wav")]);
+    let results = [
+        provider
+            .list_turns(SESSION, turn::Query::default())
+            .await
+            .map(|_| ()),
+        provider
+            .fork_session(SESSION, session::Fork::default())
+            .await
+            .map(|_| ()),
+        provider.delete_session(SESSION).await,
+        provider.logout().await,
+        session.send(audio).await.map(|_| ()),
+    ];
+    for result in results {
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. })),
+            "{result:?}"
+        );
+    }
+    session.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminals_stream_into_their_tool_call() {
+    let dir = std::env::temp_dir().join(format!("stubb-acp-terminal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = Arc::new(Fake::default());
+    let session = provider_with(&fake, |config| config.terminals = true)
+        .start_session(session::Spec {
+            cwd: dir.clone(),
+            settings: session::Settings::default(),
+        })
+        .await
+        .unwrap();
+    assert!(fake.seen.lock().unwrap().terminal);
+    let mut events = session.subscribe();
+    session.send(turn::Input::text("terminal")).await.unwrap();
+    let mut seen = Vec::new();
+    // The first output arrives while the command still waits.
+    loop {
+        let event = next(&mut events).await;
+        let output = matches!(
+            &event,
+            Event::ItemDelta { delta: turn::Delta::Output { text }, item_id, .. }
+                if text == "one" && item_id == "run-1"
+        );
+        seen.push(event);
+        if output {
+            break;
+        }
+    }
+    assert!(seen.iter().any(
+        |event| matches!(event, Event::ItemStart { item: Item::ToolCall(call), .. } if call.id == "run-1")
+    ));
+    std::fs::write(dir.join("go"), "").unwrap();
+    let events = turn_events(&mut events).await;
+    let items = ended(&events);
+    let Item::ToolCall(call) = items[0] else {
+        panic!("{items:?}");
+    };
+    assert_eq!(call.status, ToolStatus::Failed);
+    let ToolDetail::Command {
+        cwd,
+        output,
+        exit_code,
+        ..
+    } = &call.detail
+    else {
+        panic!("{call:?}");
+    };
+    assert_eq!(cwd.as_deref(), Some(dir.as_path()));
+    assert_eq!(output.as_deref(), Some("onetwo"));
+    assert_eq!(*exit_code, Some(4));
+    assert!(matches!(items[1], Item::AgentMessage { text, .. } if text == "onetwo Some(4)"));
+    session.close().await.unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn terminals_are_not_offered_by_default() {
+    let fake = Arc::new(Fake::default());
+    let session = provider(&fake)
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    assert!(!fake.seen.lock().unwrap().terminal);
+    let mut events = session.subscribe();
+    session.send(turn::Input::text("terminal")).await.unwrap();
+    let events = turn_events(&mut events).await;
+    assert!(
+        matches!(ended(&events)[1], Item::AgentMessage { text, .. } if text == "Method not found")
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn audio_and_files_precede_the_text() {
+    let fake = Arc::new(Fake::default());
+    let session = provider(&fake)
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("stubb-acp-audio-{}.txt", std::process::id()));
+    std::fs::write(&path, b"hi").unwrap();
+    let mut events = session.subscribe();
+    let input = turn::Input::text("hello")
+        .with_audio(vec![turn::Audio::new(&path, "audio/wav")])
+        .with_files(vec![turn::File::new(&path)]);
+    session.send(input).await.unwrap();
+    let events = turn_events(&mut events).await;
+    std::fs::remove_file(&path).unwrap();
+    let prompt = fake.seen.lock().unwrap().prompts[0].clone();
+    assert_eq!(prompt[0]["type"], "audio");
+    assert_eq!(prompt[0]["data"], "aGk=");
+    assert_eq!(prompt[1]["resource"]["text"], "hi");
+    assert_eq!(prompt[2]["text"], "hello");
+    assert!(matches!(ended(&events)[0], Item::UserMessage { content, .. } if content.len() == 3));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn every_option_can_be_read_and_changed() {
+    let fake = Arc::new(Fake::default());
+    let session = provider(&fake)
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    let options = session.options().unwrap();
+    assert_eq!(options.len(), 3);
+    assert_eq!(options[0].category.as_deref(), Some("model"));
+    assert_eq!(
+        options[2].kind,
+        session::OptionKind::Boolean { current: false }
+    );
+    session.set_option("web", true.into()).await.unwrap();
+    assert_eq!(
+        session.options().unwrap()[2].kind,
+        session::OptionKind::Boolean { current: true }
+    );
+    session.set_option("model", "smart".into()).await.unwrap();
+    for (id, value) in [
+        ("missing", true.into()),
+        ("web", "smart".into()),
+        ("model", "missing".into()),
+        ("model", true.into()),
+    ] {
+        let result = session.set_option(id, value).await;
+        assert!(matches!(result, Err(Error::InvalidSetting { .. })));
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn notices_are_reported_apart_from_the_turn() {
+    let fake = Arc::new(Fake::default());
+    let session = provider(&fake)
+        .start_session(spec(session::Settings::default()))
+        .await
+        .unwrap();
+    let mut events = session.subscribe();
+    session.send(turn::Input::text("notice")).await.unwrap();
+    let events = turn_events(&mut events).await;
+    assert!(events.contains(&Event::Notice {
+        severity: session::NoticeSeverity::Warning,
+        title: "Low credit".into(),
+        description: Some("Top up soon".into()),
+    }));
+    session.close().await.unwrap();
 }
 
 /// A real process: a shell script that answers `initialize`, so spawning,

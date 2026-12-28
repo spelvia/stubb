@@ -67,6 +67,7 @@ impl session::Driver for PiSession {
                     stderr: "the Pi process for this session has exited".to_owned(),
                 });
             }
+            input.refuse_attachments()?;
             let mut images = Vec::with_capacity(input.images.len());
             for image in &input.images {
                 images.push(json!({

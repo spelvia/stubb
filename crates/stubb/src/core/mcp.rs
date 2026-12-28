@@ -1,4 +1,7 @@
-//! Prompt discovery and retrieval on a connected Model Context Protocol server.
+//! Model Context Protocol servers: the ones a session's agent connects to
+//! ([`Server`]), and prompt discovery and retrieval on a connected one.
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// An MCP prompt as exposed by the current session. Some providers publish
@@ -16,6 +19,129 @@ pub struct Argument {
     pub name: String,
     pub description: Option<String>,
     pub required: bool,
+}
+
+/// An MCP server a session's agent connects to; see
+/// [`Settings::mcp_servers`](crate::session::Settings::mcp_servers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Server {
+    /// The name the agent shows for it, and names its tools after.
+    pub name: String,
+    pub transport: Transport,
+}
+
+/// How an agent reaches a [`Server`]. Its `Debug` output leaves out the
+/// values of variables and headers, which often hold credentials.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum Transport {
+    /// A program the agent starts.
+    Stdio {
+        /// Its path; a bare name is looked up like an agent's program.
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        /// Variables set for it.
+        #[serde(default)]
+        env: Vec<(String, String)>,
+    },
+    /// A streamable HTTP server.
+    Http {
+        url: String,
+        /// Headers sent with every request.
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+    },
+    /// A server of MCP's older HTTP transport, with server-sent events.
+    Sse {
+        url: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+    },
+}
+
+impl Server {
+    /// A program the agent starts.
+    pub fn stdio<I, S>(name: impl Into<String>, command: impl Into<PathBuf>, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            name: name.into(),
+            transport: Transport::Stdio {
+                command: command.into(),
+                args: args.into_iter().map(Into::into).collect(),
+                env: Vec::new(),
+            },
+        }
+    }
+
+    /// A streamable HTTP server.
+    pub fn http(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: Transport::Http {
+                url: url.into(),
+                headers: Vec::new(),
+            },
+        }
+    }
+
+    /// A server of MCP's older HTTP transport.
+    pub fn sse(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: Transport::Sse {
+                url: url.into(),
+                headers: Vec::new(),
+            },
+        }
+    }
+
+    /// Adds a variable for a program, or a header for a remote server.
+    #[must_use]
+    pub fn with(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let values = match &mut self.transport {
+            Transport::Stdio { env, .. } => env,
+            Transport::Http { headers, .. } | Transport::Sse { headers, .. } => headers,
+        };
+        values.push((name.into(), value.into()));
+        self
+    }
+}
+
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn names(values: &[(String, String)]) -> Vec<&str> {
+            values.iter().map(|(name, _)| name.as_str()).collect()
+        }
+        match self {
+            Self::Stdio { command, args, env } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env", &names(env))
+                .finish(),
+            Self::Http { url, headers } => f
+                .debug_struct("Http")
+                .field("url", url)
+                .field("headers", &names(headers))
+                .finish(),
+            Self::Sse { url, headers } => f
+                .debug_struct("Sse")
+                .field("url", url)
+                .field("headers", &names(headers))
+                .finish(),
+        }
+    }
 }
 
 #[cfg(feature = "mcp")]
@@ -160,6 +286,31 @@ for line in sys.stdin:
                 serde_json::to_value(result).unwrap()[0]["content"]["text"],
                 format!("{server} hello world")
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::Server;
+
+    #[test]
+    fn servers_round_trip_and_hide_credentials_from_debug_output() {
+        let servers = [
+            Server::stdio("files", "/bin/mcp", ["--stdio"]).with("TOKEN", "s3cret"),
+            Server::http("web", "https://example.com/mcp").with("Authorization", "s3cret"),
+            Server::sse("old", "https://example.com/sse"),
+        ];
+        assert_eq!(
+            serde_json::to_value(&servers[0]).unwrap(),
+            serde_json::json!({ "name": "files", "transport": {
+                "type": "stdio", "command": "/bin/mcp", "args": ["--stdio"], "env": [["TOKEN", "s3cret"]]
+            } })
+        );
+        for server in servers {
+            let json = serde_json::to_value(&server).unwrap();
+            assert_eq!(serde_json::from_value::<Server>(json).unwrap(), server);
+            assert!(!format!("{server:?}").contains("s3cret"));
         }
     }
 }

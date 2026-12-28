@@ -7,8 +7,9 @@ use std::time::Duration;
 use agent_client_protocol::v1::schema as wire;
 use tokio::sync::broadcast;
 
-use super::config;
 use super::connection::Connection;
+use super::protocol::history::instructions;
+use super::{config, prompt};
 use crate::core::runtime::files::now;
 use crate::provider::BoxFuture;
 use crate::session::{self, CloseReason};
@@ -25,6 +26,8 @@ pub(super) struct AcpSession {
     /// of a new session, sent once, ahead of its first prompt. ACP has no
     /// system prompt; a loaded session already holds them in its history.
     pub(super) instructions: std::sync::Mutex<Option<String>>,
+    /// Until when to wait for the agent's first report of its commands.
+    pub(super) commands_by: tokio::time::Instant,
 }
 
 /// A finished turn as [`session::Event::TurnEnd`] reports it.
@@ -46,13 +49,6 @@ pub(super) fn ended_turn(
     }
 }
 
-/// The host's instructions as a prompt's leading text block.
-fn instructions_block(instructions: &str) -> wire::ContentBlock {
-    wire::ContentBlock::Text(wire::TextContent::new(format!(
-        "<system-instructions>\n{instructions}\n</system-instructions>"
-    )))
-}
-
 impl AcpSession {
     fn capabilities(&self) -> &wire::AgentCapabilities {
         &self.connection.init.agent_capabilities
@@ -64,21 +60,7 @@ impl AcpSession {
                 stderr: self.connection.state.closed_reason().unwrap_or_default(),
             });
         }
-        if !input.images.is_empty() && !self.capabilities().prompt_capabilities.image {
-            return Err(Error::Unsupported {
-                operation: "image_input",
-            });
-        }
-        let mut prompt = Vec::with_capacity(input.images.len() + 1);
-        for image in &input.images {
-            prompt.push(wire::ContentBlock::Image(wire::ImageContent::new(
-                image.base64().await?,
-                image.mime_type.clone(),
-            )));
-        }
-        prompt.push(wire::ContentBlock::Text(wire::TextContent::new(
-            input.text.clone(),
-        )));
+        let mut prompt = prompt::blocks(&input, &self.capabilities().prompt_capabilities).await?;
 
         let state = &self.connection.state;
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -103,8 +85,13 @@ impl AcpSession {
             },
         });
 
-        if let Some(instructions) = self.instructions.lock().expect("instructions lock").take() {
-            prompt.insert(0, instructions_block(&instructions));
+        // Agents recognise a command only at the start of the prompt, so the
+        // instructions then wait for the next one.
+        if !state.is_command(&input.text)
+            && let Some(text) = self.instructions.lock().expect("instructions lock").take()
+        {
+            let text = wire::TextContent::new(instructions(&text));
+            prompt.insert(0, wire::ContentBlock::Text(text));
         }
         let connection = Arc::clone(&self.connection);
         let request = wire::PromptRequest::new(self.session_id.clone(), prompt);
@@ -205,6 +192,22 @@ impl AcpSession {
         Ok(())
     }
 
+    async fn change_option(&self, id: &str, value: &session::OptionValue) -> Result<()> {
+        let state = &self.connection.state;
+        let value = config::option_value(&state.config_options(), id, value)?;
+        let request = wire::SetSessionConfigOptionRequest::new(
+            self.session_id.clone(),
+            wire::SessionConfigId::new(id.to_owned()),
+            value,
+        );
+        let response = self
+            .connection
+            .request("session/set_config_option", request, self.request_timeout)
+            .await?;
+        state.set_config(None, Some(response.config_options));
+        Ok(())
+    }
+
     async fn detach(&self) -> Result<()> {
         if !self.connection.is_alive() {
             return Ok(());
@@ -298,6 +301,38 @@ impl session::Driver for AcpSession {
 
     fn set_mode<'a>(&'a self, mode_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.switch_mode(mode_id))
+    }
+
+    fn options(&self) -> Result<Vec<session::ConfigOption>> {
+        Ok(config::describe(&self.connection.state.config_options()))
+    }
+
+    fn set_option<'a>(
+        &'a self,
+        id: &'a str,
+        value: session::OptionValue,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.change_option(id, &value).await })
+    }
+
+    /// The agent's slash commands.
+    fn skills(&self) -> BoxFuture<'_, Result<Vec<session::Skill>>> {
+        Box::pin(async { Ok(self.connection.state.commands(self.commands_by).await) })
+    }
+
+    fn invoke_skill<'a>(
+        &'a self,
+        id: &'a str,
+        input: turn::Input,
+    ) -> BoxFuture<'a, Result<turn::Receipt>> {
+        Box::pin(async move {
+            let commands = self.connection.state.commands(self.commands_by).await;
+            let command = commands
+                .into_iter()
+                .find(|command| command.id == id)
+                .ok_or_else(|| session::Skill::unavailable(id))?;
+            self.prompt(command.slash_input(input)).await
+        })
     }
 
     fn close(&self) -> BoxFuture<'_, Result<()>> {
