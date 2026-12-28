@@ -29,6 +29,10 @@ const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "
 pub struct PiConfig {
     /// The `pi` executable; a bare name is resolved through `PATH`.
     pub executable: PathBuf,
+    /// Arguments placed before the provider-owned CLI options.
+    pub args: Vec<String>,
+    /// Overrides the local process directory when a wrapper sets the actual agent directory.
+    pub process_cwd: Option<PathBuf>,
     /// Pi's agent directory, holding its settings and sessions. Defaults to
     /// `$PI_CODING_AGENT_DIR`, then `~/.pi/agent`. When set, it is also
     /// passed to `pi`.
@@ -46,6 +50,8 @@ impl Default for PiConfig {
     fn default() -> Self {
         Self {
             executable: PathBuf::from("pi"),
+            args: Vec::new(),
+            process_cwd: None,
             agent_dir: None,
             startup_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(30),
@@ -89,10 +95,7 @@ impl Pi {
     /// Models configured in Pi, read from a short-lived `pi` process.
     pub async fn catalog(&self) -> Result<Catalog> {
         let process = self.spawn(&std::env::temp_dir(), Conversation::None, None)?;
-        let version = tokio::spawn(version(
-            self.config.executable.clone(),
-            self.config.environment.clone(),
-        ));
+        let version = tokio::spawn(version(self.config.clone()));
         let loaded = async {
             let state = process
                 .command(json!({ "type": "get_state" }), self.config.startup_timeout)
@@ -283,9 +286,10 @@ impl Pi {
     ) -> Result<PiProcess> {
         PiProcess::spawn(&Launch {
             executable: &self.config.executable,
+            args: &self.config.args,
             agent_dir: self.config.agent_dir.as_deref(),
             environment: &self.config.environment,
-            cwd,
+            cwd: self.config.process_cwd.as_deref().unwrap_or(cwd),
             conversation,
             append_system_prompt,
         })
@@ -430,10 +434,13 @@ impl Pi {
 }
 
 /// `pi --version`, e.g. `1.0.2`.
-async fn version(executable: PathBuf, environment: Environment) -> Option<String> {
-    let mut command = Command::new(executable);
-    command.arg("--version");
-    environment.apply(&mut command);
+async fn version(config: PiConfig) -> Option<String> {
+    let mut command = Command::new(&config.executable);
+    command.args(&config.args).arg("--version");
+    if let Some(cwd) = &config.process_cwd {
+        command.current_dir(cwd);
+    }
+    config.environment.apply(&mut command);
     let output = tokio::time::timeout(Duration::from_secs(10), command.output())
         .await
         .ok()?
@@ -557,6 +564,42 @@ impl Provider for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_arguments_and_local_cwd_apply_to_catalog_and_version() {
+        let cwd = std::env::temp_dir().join(format!("stubb-pi-wrapper-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let executable = cwd.join("pi");
+        crate::process::write_executable(
+            &executable,
+            r#"#!/bin/sh
+[ "$1" = wrapper ] || exit 1
+shift
+if [ "$1" = --version ]; then
+    touch version
+    printf '1.8.0\n'
+    exit
+fi
+[ "$1" = --mode ] && [ "$2" = rpc ] || exit 1
+touch catalog
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    printf '{"type":"response","id":"%s","success":true,"data":{"models":[]}}\n' "$id"
+done
+"#,
+        );
+        let pi = Pi::new(PiConfig {
+            executable,
+            args: vec!["wrapper".into()],
+            process_cwd: Some(cwd.clone()),
+            ..Default::default()
+        });
+        let result = pi.catalog().await.unwrap();
+        assert_eq!(result.provider.version.as_deref(), Some("1.8.0"));
+        assert!(cwd.join("catalog").is_file() && cwd.join("version").is_file());
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
 
     #[test]
     fn lists_thinking_levels_like_pi() {

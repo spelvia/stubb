@@ -43,6 +43,7 @@ pub(super) enum Conversation<'a> {
 
 pub(super) struct Launch<'a> {
     pub executable: &'a Path,
+    pub args: &'a [String],
     pub agent_dir: Option<&'a Path>,
     pub environment: &'a Environment,
     pub cwd: &'a Path,
@@ -76,6 +77,7 @@ impl PiProcess {
     pub(super) fn spawn(launch: &Launch<'_>) -> Result<Self> {
         let mut command = Command::new(launch.executable);
         command
+            .args(launch.args)
             .args(["--mode", "rpc"])
             .current_dir(launch.cwd)
             .stdin(Stdio::piped())
