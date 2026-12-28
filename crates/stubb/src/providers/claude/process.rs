@@ -414,6 +414,7 @@ impl ClaudeProcess {
         turn_id: &str,
         input: &crate::turn::Input,
     ) -> Result<()> {
+        input.refuse_attachments()?;
         // Images go first, as Anthropic advises; each is read before the
         // turn is announced, so an unreadable one fails cleanly.
         let mut content = Vec::with_capacity(input.images.len() + 1);

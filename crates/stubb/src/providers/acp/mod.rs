@@ -17,9 +17,16 @@
 //! [request flow](crate::request).
 //!
 //! Stubb offers the agent its file system, restricted to the session's
-//! folder (and, for reading, its additional folders), but no terminals:
-//! agents run commands themselves. Images are sent only to agents that
-//! accept them.
+//! folder (and, for reading, its additional folders). Agents run commands
+//! themselves, unless the host offers them terminals with
+//! [`AcpConfig::terminals`]. Images and audio are sent only to agents that
+//! accept them; files go along as their contents or as links.
+//!
+//! The agent's slash commands are the session's
+//! [`skills`](crate::Session::skills), its own settings are
+//! [`Session::options`](crate::Session::options), and
+//! [`Settings::mcp_servers`](crate::session::Settings::mcp_servers) are
+//! passed on to it.
 //!
 //! ACP has no system prompt. A new session's
 //! [`Settings::append_system_prompt`](crate::session::Settings::append_system_prompt)
@@ -31,12 +38,15 @@
 //! category `model` and `thought_level`; an agent without them has one
 //! model, `default`. Its modes (a `mode` option, or ACP session modes) are
 //! available through [`Session::modes`](crate::Session::modes) and [`Session::set_mode`](crate::Session::set_mode). Reading
-//! models needs a session, so [`AcpProvider::catalog`] starts the agent and
-//! creates a session in the system's temporary folder.
+//! models and modes before a session starts needs one too, so
+//! [`AcpProvider::catalog`] starts the agent and creates a session in the
+//! system's temporary folder.
 //!
-//! Stored sessions are listed through `session/list` when the agent offers
-//! it. ACP has no way to read a stored session's turns without loading it,
-//! so [`Provider::list_turns`](crate::Provider::list_turns) is unsupported, as are account quotas.
+//! Stored sessions are listed, forked and deleted when the agent offers it
+//! ([`Provider::capabilities`](crate::Provider::capabilities) tells, once the
+//! agent was reached). ACP reads a stored session's turns only by loading
+//! it, so [`Provider::list_turns`](crate::Provider::list_turns) does that in an agent process of its own.
+//! Forks copy the whole session. Account quotas are unsupported.
 //!
 //! ```no_run
 //! # async fn demo() -> stubb::Result<()> {
@@ -58,6 +68,7 @@
 mod config;
 mod live;
 mod probe;
+mod prompt;
 #[cfg(test)]
 mod tests;
 pub use probe::{AgentInfo, AuthMethod, Capabilities, Report, probe};

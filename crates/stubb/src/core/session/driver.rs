@@ -164,6 +164,26 @@ pub trait Driver: Send + Sync {
             })
         })
     }
+    /// The agent's own settings. Adapters without them keep the default,
+    /// which reports the operation as unsupported.
+    fn options(&self) -> Result<Vec<super::ConfigOption>> {
+        Err(Error::Unsupported {
+            operation: "options",
+        })
+    }
+    /// Changes one of the agent's own settings. Adapters without them keep
+    /// the default, which reports the operation as unsupported.
+    fn set_option<'a>(
+        &'a self,
+        _id: &'a str,
+        _value: super::OptionValue,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "set_option",
+            })
+        })
+    }
     /// Detaches from the session, announcing [`Event::Closed`] with
     /// [`super::CloseReason::Client`] if it was still live.
     fn close(&self) -> BoxFuture<'_, Result<()>>;

@@ -4,9 +4,9 @@
 //! input and output. The SDK's connection runs on a background task; Stubb
 //! keeps its handle to send requests. The agent's own requests are answered
 //! here: permission prompts go through [`State`], file reads and writes are
-//! served from disk within the session's folders, and anything else (such
-//! as terminals, which Stubb does not offer) is refused by the SDK as an
-//! unknown method.
+//! served from disk within the session's folders, commands run in
+//! [`Terminals`] when the host offers them, and anything else is refused by
+//! the SDK as an unknown method.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -21,10 +21,12 @@ use agent_client_protocol::{self as sdk, Agent, Client, ConnectTo, Lines, Untype
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::events::{self, Turn};
+use super::history::Replay;
+use super::terminal::{self, Terminals};
 use crate::process::Environment;
 use crate::providers::acp::Launch;
 use crate::request::{self, Decision};
@@ -68,8 +70,9 @@ impl Connection {
         timeout: Duration,
         auth_method: Option<&str>,
         client_file_system: bool,
+        terminals: Option<terminal::Host>,
     ) -> Result<Self> {
-        let state = Arc::new(State::new(client_file_system));
+        let state = Arc::new(State::new(client_file_system, terminals));
         let (child, (cx, stop, driver)) = match connector {
             Connector::Process {
                 launch,
@@ -120,7 +123,7 @@ impl Connection {
             .fs(wire::FileSystemCapabilities::new()
                 .read_text_file(self.state.client_file_system)
                 .write_text_file(self.state.client_file_system))
-            .terminal(false)
+            .terminal(self.state.terminals.offered())
             .elicitation(
                 wire::ElicitationCapabilities::new()
                     .form(wire::ElicitationFormCapabilities::new())
@@ -128,7 +131,12 @@ impl Connection {
             )
             .session(
                 wire::ClientSessionCapabilities::new()
-                    .compaction(wire::CompactionCapabilities::new()),
+                    .compaction(wire::CompactionCapabilities::new())
+                    .notices(wire::NoticeCapabilities::new())
+                    .config_options(
+                        wire::SessionConfigOptionsCapabilities::new()
+                            .boolean(wire::BooleanConfigOptionCapabilities::new()),
+                    ),
             );
         let request =
             wire::InitializeRequest::new(agent_client_protocol::schema::ProtocolVersion::V1)
@@ -205,6 +213,7 @@ impl Connection {
     /// waits briefly for it to exit before killing it.
     pub(in crate::providers::acp) async fn shutdown(&self) {
         self.state.closing.store(true, Ordering::SeqCst);
+        self.state.terminals.kill_all();
         if let Some(stop) = self.stop.lock().expect("stop lock").take() {
             let _ = stop.send(());
         }
@@ -323,6 +332,11 @@ async fn connect(
             let reads = Arc::clone(&state);
             let writes = Arc::clone(&state);
             let updates = Arc::clone(&state);
+            let creates = Arc::clone(&state);
+            let outputs = Arc::clone(&state);
+            let waits = Arc::clone(&state);
+            let kills = Arc::clone(&state);
+            let releases = Arc::clone(&state);
             let result = Client
                 .v1()
                 .name("stubb")
@@ -366,6 +380,67 @@ async fn connect(
                             let _ =
                                 responder.respond_with_result(write_text(&roots, &request).await);
                         });
+                        Ok(())
+                    },
+                    sdk::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: wire::CreateTerminalRequest,
+                                responder: sdk::v1::Responder<wire::CreateTerminalResponse>,
+                                _cx| {
+                        let cwd = creates.folder();
+                        let _ =
+                            responder.respond_with_result(creates.terminals.create(&request, cwd));
+                        Ok(())
+                    },
+                    sdk::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: wire::TerminalOutputRequest,
+                                responder: sdk::v1::Responder<wire::TerminalOutputResponse>,
+                                _cx| {
+                        let _ = responder
+                            .respond_with_result(outputs.terminals.output(&request.terminal_id));
+                        Ok(())
+                    },
+                    sdk::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: wire::WaitForTerminalExitRequest,
+                                responder: sdk::v1::Responder<
+                        wire::WaitForTerminalExitResponse,
+                    >,
+                                _cx| {
+                        match waits.terminals.wait(&request.terminal_id) {
+                            Ok(exit) => {
+                                tokio::spawn(async move {
+                                    let _ = responder.respond_with_result(exit.await);
+                                });
+                            }
+                            Err(error) => {
+                                let _ = responder.respond_with_error(error);
+                            }
+                        }
+                        Ok(())
+                    },
+                    sdk::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: wire::KillTerminalRequest,
+                                responder: sdk::v1::Responder<wire::KillTerminalResponse>,
+                                _cx| {
+                        let _ = responder
+                            .respond_with_result(kills.terminals.kill(&request.terminal_id));
+                        Ok(())
+                    },
+                    sdk::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: wire::ReleaseTerminalRequest,
+                                responder: sdk::v1::Responder<wire::ReleaseTerminalResponse>,
+                                _cx| {
+                        let _ = responder
+                            .respond_with_result(releases.terminals.release(&request.terminal_id));
                         Ok(())
                     },
                     sdk::on_receive_request!(),
@@ -439,6 +514,9 @@ impl Pending {
 /// handlers.
 pub(in crate::providers::acp) struct State {
     events: broadcast::Sender<session::Event>,
+    terminals: Arc<Terminals>,
+    /// The agent's slash commands, once it reported them.
+    commands: watch::Sender<Option<Vec<session::Skill>>>,
     inner: Mutex<Inner>,
     next_request: AtomicU64,
     closing: AtomicBool,
@@ -459,13 +537,18 @@ struct Inner {
     config_options: Vec<wire::SessionConfigOption>,
     modes: Option<wire::SessionModeState>,
     pending: HashMap<String, Pending>,
+    /// Set while a stored session is loaded only to read it.
+    replay: Option<Replay>,
     closed: Option<String>,
 }
 
 impl State {
-    fn new(client_file_system: bool) -> Self {
+    fn new(client_file_system: bool, terminals: Option<terminal::Host>) -> Self {
+        let events = broadcast::channel(EVENT_BUFFER).0;
         Self {
-            events: broadcast::channel(EVENT_BUFFER).0,
+            terminals: Arc::new(Terminals::new(terminals, events.clone())),
+            events,
+            commands: watch::channel(None).0,
             inner: Mutex::new(Inner::default()),
             next_request: AtomicU64::new(1),
             closing: AtomicBool::new(false),
@@ -516,6 +599,45 @@ impl State {
         }
     }
 
+    /// Collects updates as stored turns from now on, rather than reporting
+    /// them.
+    pub(in crate::providers::acp) fn begin_replay(&self) {
+        self.lock().replay = Some(Replay::default());
+    }
+
+    pub(in crate::providers::acp) fn end_replay(&self) -> Vec<turn::Turn> {
+        let replay = self.lock().replay.take();
+        replay.map(Replay::finish).unwrap_or_default()
+    }
+
+    /// The agent's slash commands. Agents report them shortly after the
+    /// session starts, so this waits for the first report until `deadline`.
+    pub(in crate::providers::acp) async fn commands(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Vec<session::Skill> {
+        let mut commands = self.commands.subscribe();
+        let reported = tokio::time::timeout_at(deadline, commands.wait_for(Option::is_some)).await;
+        match reported {
+            Ok(Ok(commands)) => commands.clone().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `text` starts one of the agent's slash commands.
+    pub(in crate::providers::acp) fn is_command(&self, text: &str) -> bool {
+        let Some(name) = text
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_whitespace().next())
+        else {
+            return false;
+        };
+        self.commands
+            .borrow()
+            .as_ref()
+            .is_some_and(|commands| commands.iter().any(|command| command.name == name))
+    }
+
     pub(in crate::providers::acp) fn config_options(&self) -> Vec<wire::SessionConfigOption> {
         self.lock().config_options.clone()
     }
@@ -528,6 +650,11 @@ impl State {
         if let Some(modes) = self.lock().modes.as_mut() {
             modes.current_mode_id = wire::SessionModeId::new(mode.to_owned());
         }
+    }
+
+    /// The session's folder, where its terminals start.
+    fn folder(&self) -> Option<PathBuf> {
+        self.lock().roots.first().cloned()
     }
 
     /// Where the agent may read (`write` false) or write files.
@@ -553,7 +680,8 @@ impl State {
         if inner.turn.is_some() {
             return false;
         }
-        inner.turn = Some(Turn::new(turn_id.to_owned()));
+        inner.turn =
+            Some(Turn::new(turn_id.to_owned()).with_terminals(Arc::clone(&self.terminals)));
         true
     }
 
@@ -604,9 +732,17 @@ impl State {
                 return;
             }
         };
-        let events = {
+        let (events, links) = {
             let mut inner = self.lock();
+            if let Some(replay) = inner.replay.as_mut() {
+                replay.update(&notification.update);
+                return;
+            }
             match &notification.update {
+                wire::SessionUpdate::AvailableCommandsUpdate(update) => {
+                    let commands = update.available_commands.iter().map(command).collect();
+                    self.commands.send_replace(Some(commands));
+                }
                 wire::SessionUpdate::CurrentModeUpdate(update) => {
                     if let Some(modes) = inner.modes.as_mut() {
                         modes.current_mode_id = update.current_mode_id.clone();
@@ -618,7 +754,9 @@ impl State {
                 _ => {}
             }
             let turn_id = inner.turn.as_ref().map(|turn| turn.id.clone());
-            match (&notification.update, inner.turn.as_mut()) {
+            let events = match (&notification.update, inner.turn.as_mut()) {
+                // A notice is for the user, not part of the turn.
+                (wire::SessionUpdate::Notice(notice), _) => vec![events::notice(notice)],
                 // Compactions and context size are not tied to a turn.
                 (wire::SessionUpdate::CompactionUpdate(update), _) => {
                     events::compaction(turn_id, update, &mut inner.compactions)
@@ -640,10 +778,17 @@ impl State {
                 }],
                 (update, Some(turn)) => turn.update(update),
                 (update, None) => events::raw(update).into_iter().collect(),
-            }
+            };
+            let links = inner.turn.as_mut().map(Turn::take_links);
+            (events, links.unwrap_or_default())
         };
         for event in events {
             self.emit(event);
+        }
+        // Once the tool calls are announced, their terminals may stream.
+        for link in links {
+            self.terminals
+                .link(&link.terminal_id, &link.turn_id, &link.item_id);
         }
     }
 
@@ -887,6 +1032,7 @@ impl State {
             return;
         }
         self.withdraw_requests();
+        self.terminals.kill_all();
         if let Some((turn, events)) = self.end_turn(false) {
             for event in events {
                 self.emit(event);
@@ -946,6 +1092,12 @@ impl State {
             message,
         }
     }
+}
+
+fn command(command: &wire::AvailableCommand) -> session::Skill {
+    // Some agents report the name as it is typed.
+    let name = command.name.trim_start_matches('/').to_owned();
+    session::Skill::new(name.clone(), name, command.description.clone())
 }
 
 fn choose<'a>(
@@ -1094,7 +1246,7 @@ mod tests {
 
     #[test]
     fn disabled_filesystem_has_no_allowed_roots() {
-        let state = State::new(false);
+        let state = State::new(false, None);
         state.attach("fixture", Path::new("/workspace"), &[], false);
         assert!(state.roots(false).is_empty());
         assert!(state.roots(true).is_empty());

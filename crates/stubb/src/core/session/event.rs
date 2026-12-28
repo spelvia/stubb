@@ -75,6 +75,14 @@ pub enum Event {
     /// The agent named the session, or renamed it: the title to show for
     /// it. Sent when a provider reports one, not for every session.
     Title { title: String },
+    /// The agent has something to tell the user that is not part of its
+    /// answer, such as a deprecated setting. Shown once: it is not stored
+    /// with the conversation.
+    Notice {
+        severity: NoticeSeverity,
+        title: String,
+        description: Option<String>,
+    },
     /// The agent reported an error. While `retrying`, the turn continues.
     Error {
         turn_id: Option<String>,
@@ -105,6 +113,19 @@ pub enum Event {
     /// stored events. Serializes back to the same JSON.
     #[serde(untagged)]
     Unknown(Value),
+}
+
+/// How important an [`Event::Notice`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum NoticeSeverity {
+    Info,
+    Warning,
+    Error,
+    /// A severity this version of Stubb does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a live session ended.

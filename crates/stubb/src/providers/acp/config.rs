@@ -11,6 +11,7 @@ use agent_client_protocol::v1::schema as wire;
 
 use crate::catalog::{self, FastMode};
 use crate::session;
+use crate::{Error, Result};
 
 /// The id Stubb uses for an agent's only model when it offers no choice.
 pub(super) const DEFAULT_MODEL: &str = "default";
@@ -34,23 +35,26 @@ pub(super) fn select<'a>(
         let wire::SessionConfigKind::Select(select) = &option.kind else {
             return None;
         };
-        let choice = |choice: &wire::SessionConfigSelectOption| Choice {
-            value: choice.value.0.to_string(),
-            name: choice.name.clone(),
-            description: choice.description.clone(),
-        };
-        let choices = match &select.options {
-            wire::SessionConfigSelectOptions::Ungrouped(choices) => {
-                choices.iter().map(choice).collect()
-            }
-            wire::SessionConfigSelectOptions::Grouped(groups) => groups
-                .iter()
-                .flat_map(|group| group.options.iter().map(choice))
-                .collect(),
-            _ => Vec::new(),
-        };
-        Some((option, select.current_value.0.to_string(), choices))
+        Some((option, select.current_value.0.to_string(), choices(select)))
     })
+}
+
+fn choices(select: &wire::SessionConfigSelect) -> Vec<Choice> {
+    let choice = |choice: &wire::SessionConfigSelectOption| Choice {
+        value: choice.value.0.to_string(),
+        name: choice.name.clone(),
+        description: choice.description.clone(),
+    };
+    match &select.options {
+        wire::SessionConfigSelectOptions::Ungrouped(choices) => {
+            choices.iter().map(choice).collect()
+        }
+        wire::SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter().map(choice))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The current value of a category's select option.
@@ -142,6 +146,79 @@ pub(super) fn modes(
             })
             .collect(),
     })
+}
+
+/// Every option of the session, as [`session::Session::options`] reports it.
+pub(super) fn describe(options: &[wire::SessionConfigOption]) -> Vec<session::ConfigOption> {
+    options
+        .iter()
+        .filter_map(|option| {
+            let kind = match &option.kind {
+                wire::SessionConfigKind::Select(select) => session::OptionKind::Select {
+                    current: select.current_value.0.to_string(),
+                    choices: choices(select)
+                        .into_iter()
+                        .map(|choice| session::OptionChoice {
+                            value: choice.value,
+                            name: choice.name,
+                            description: choice.description,
+                        })
+                        .collect(),
+                },
+                wire::SessionConfigKind::Boolean(boolean) => session::OptionKind::Boolean {
+                    current: boolean.current_value,
+                },
+                _ => return None,
+            };
+            Some(session::ConfigOption {
+                id: option.id.0.to_string(),
+                name: option.name.clone(),
+                description: option.description.clone(),
+                category: option
+                    .category
+                    .as_ref()
+                    .and_then(|category| serde_json::to_value(category).ok())
+                    .and_then(|category| category.as_str().map(str::to_owned)),
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// `value` for the option `id`, checked against what the agent offers.
+pub(super) fn option_value(
+    options: &[wire::SessionConfigOption],
+    id: &str,
+    value: &session::OptionValue,
+) -> Result<wire::SessionConfigOptionValue> {
+    let invalid = |value: &str, reason: &str| Error::InvalidSetting {
+        setting: "option",
+        value: value.to_owned(),
+        reason: reason.to_owned(),
+    };
+    let option = options
+        .iter()
+        .find(|option| *option.id.0 == *id)
+        .ok_or_else(|| invalid(id, "the agent does not have this option"))?;
+    match (&option.kind, value) {
+        (wire::SessionConfigKind::Boolean(_), session::OptionValue::Boolean(value)) => {
+            Ok(wire::SessionConfigOptionValue::Boolean { value: *value })
+        }
+        (wire::SessionConfigKind::Select(select), session::OptionValue::Choice(value)) => {
+            if !choices(select).iter().any(|choice| choice.value == *value) {
+                return Err(invalid(value, "the agent does not offer this value"));
+            }
+            Ok(wire::SessionConfigOptionValue::ValueId {
+                value: wire::SessionConfigValueId::new(value.clone()),
+            })
+        }
+        (_, session::OptionValue::Boolean(value)) => {
+            Err(invalid(&value.to_string(), "this option is not on or off"))
+        }
+        (_, session::OptionValue::Choice(value)) => {
+            Err(invalid(value, "this option takes no such value"))
+        }
+    }
 }
 
 #[cfg(test)]

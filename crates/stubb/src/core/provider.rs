@@ -55,7 +55,8 @@ pub trait Provider: Send + Sync {
     fn read_session<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<session::Summary>>;
 
     /// Stored turns of a session, oldest first. A turn has the same id it
-    /// had live, and starts with its user message. An unknown id is
+    /// had live, and starts with its user message; ACP agents store no turn
+    /// ids, so theirs are numbered instead. An unknown id is
     /// [`Error::SessionNotFound`].
     fn list_turns<'a>(
         &'a self,
@@ -137,7 +138,9 @@ pub trait Provider: Send + Sync {
     /// written so far.
     ///
     /// An unknown session is [`Error::SessionNotFound`]; a turn the session
-    /// does not have is [`Error::TurnNotFound`]. Providers without native
+    /// does not have is [`Error::TurnNotFound`]. ACP agents only fork whole
+    /// sessions, so for them any `at_turn` is [`Error::Unsupported`]; see
+    /// [`Capabilities::fork_at_turn`]. Providers without native
     /// forking return [`Error::Unsupported`] and report
     /// [`Capabilities::fork_session`] as `false`.
     fn fork_session<'a>(
@@ -148,6 +151,19 @@ pub trait Provider: Send + Sync {
         Box::pin(async {
             Err(Error::Unsupported {
                 operation: "fork_session",
+            })
+        })
+    }
+
+    /// Deletes a stored session from the agent's own store, for good. Close
+    /// it first when it is live. An unknown session is
+    /// [`Error::SessionNotFound`]. Providers that cannot delete return
+    /// [`Error::Unsupported`] and report
+    /// [`Capabilities::delete_session`] as `false`.
+    fn delete_session<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "delete_session",
             })
         })
     }
@@ -185,6 +201,10 @@ pub struct Capabilities {
     /// [`Provider::fork_session`] works.
     #[serde(default)]
     pub fork_session: bool,
+    /// [`Provider::fork_session`] can stop at a turn
+    /// ([`session::Fork::at_turn`]) rather than only copy the whole session.
+    #[serde(default)]
+    pub fork_at_turn: bool,
     /// [`Provider::list_sessions`] and [`Provider::read_session`] work, so
     /// a host can offer to browse or import the agent's stored sessions.
     #[serde(default)]
@@ -193,6 +213,9 @@ pub struct Capabilities {
     /// read without loading it.
     #[serde(default)]
     pub list_turns: bool,
+    /// [`Provider::delete_session`] works.
+    #[serde(default)]
+    pub delete_session: bool,
 }
 
 impl Capabilities {
@@ -200,8 +223,10 @@ impl Capabilities {
     /// agent's session store.
     pub(crate) const STORED: Self = Self {
         fork_session: true,
+        fork_at_turn: true,
         list_sessions: true,
         list_turns: true,
+        delete_session: false,
     };
 }
 
@@ -263,7 +288,10 @@ mod tests {
     fn capabilities_serialize_in_camel_case() {
         assert_eq!(
             serde_json::to_value(Capabilities::STORED).unwrap(),
-            serde_json::json!({ "forkSession": true, "listSessions": true, "listTurns": true })
+            serde_json::json!({
+                "forkSession": true, "forkAtTurn": true, "listSessions": true,
+                "listTurns": true, "deleteSession": false
+            })
         );
         let read: Capabilities = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(read, Capabilities::default());

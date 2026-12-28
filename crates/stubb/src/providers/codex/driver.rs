@@ -70,6 +70,7 @@ impl CodexSession {
         input: turn::Input,
         skill: Option<&session::Skill>,
     ) -> Result<turn::Receipt> {
+        input.refuse_attachments()?;
         let overrides = self.overrides.lock().expect("overrides lock").take();
         let response: types::TurnStartResponse = self
             .connection
