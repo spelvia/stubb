@@ -347,7 +347,10 @@ async fn turns_ask_for_a_reasoning_summary() {
             })
             .await
             .unwrap();
+        let other = live.clone();
+        assert_eq!(other.resume_id(), None);
         live.send(crate::turn::Input::text("hi")).await.unwrap();
+        assert_eq!(other.resume_id(), Some(live.id()));
         live.close().await.unwrap();
         codex.shutdown().await;
 
@@ -640,9 +643,11 @@ async fn invokes_only_catalogued_skills_with_instructions_and_images() {
             .await
             .is_err()
     );
+    assert_eq!(session.resume_id(), None);
     let input = crate::turn::Input::text("inspect the screenshot")
         .with_images(vec![crate::turn::Image::new("/tmp/image.png", "image/png")]);
     session.invoke_skill(&skills[0].id, input).await.unwrap();
+    assert_eq!(session.resume_id(), Some(session.id()));
     let requests: Vec<serde_json::Value> = lines(&folder, "requests")
         .into_iter()
         .map(|line| serde_json::from_str(&line).unwrap())

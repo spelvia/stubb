@@ -257,6 +257,11 @@ fn stop_status(reason: &wire::StopReason, interrupted: bool) -> (turn::Status, O
 }
 
 impl session::Driver for AcpSession {
+    fn supports_resume(&self) -> bool {
+        let capabilities = self.capabilities();
+        capabilities.load_session || capabilities.session_capabilities.resume.is_some()
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<session::Event> {
         self.connection.state.subscribe()
     }
