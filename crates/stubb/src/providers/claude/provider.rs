@@ -253,8 +253,14 @@ impl Claude {
             updated_at: now(),
             source: None,
         };
-        self.open(Conversation::New { id: &id }, summary, spec.settings, false)
-            .await
+        self.open(
+            Conversation::New { id: &id },
+            summary,
+            spec.settings,
+            false,
+            false,
+        )
+        .await
     }
 
     /// Loads a stored session into a new `claude` process in the session's
@@ -263,7 +269,33 @@ impl Claude {
         self.validate(&settings).await?;
         let mut summary = self.read_session(id).await?;
         summary.status = session::Status::Idle;
-        self.open(Conversation::Resume { id }, summary, settings, true)
+        self.open(Conversation::Resume { id }, summary, settings, true, true)
+            .await
+    }
+
+    /// Resumes a known session when the launcher can access its transcript
+    /// but the host application cannot read the agent's session store.
+    pub async fn resume_session_in(
+        &self,
+        id: &str,
+        cwd: PathBuf,
+        settings: session::Settings,
+    ) -> Result<Session> {
+        self.validate(&settings).await?;
+        let summary = session::Summary {
+            id: id.into(),
+            provider: PROVIDER_ID.into(),
+            title: None,
+            preview: String::new(),
+            cwd,
+            model: settings.model.clone(),
+            effort: settings.effort.clone(),
+            status: session::Status::Idle,
+            created_at: now(),
+            updated_at: now(),
+            source: None,
+        };
+        self.open(Conversation::Resume { id }, summary, settings, true, false)
             .await
     }
 
@@ -332,8 +364,9 @@ impl Claude {
         summary: session::Summary,
         settings: session::Settings,
         restored: bool,
+        load_stored: bool,
     ) -> Result<Session> {
-        let bootstrap = if restored {
+        let bootstrap = if load_stored {
             let stored = self.stored(&summary.id).await?;
             Some(
                 files::blocking(move || {
@@ -702,6 +735,39 @@ impl Provider for Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_in_works_without_a_local_transcript() {
+        let cwd = std::env::temp_dir().join(format!("stubb-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let executable = cwd.join("claude");
+        let script = r#"#!/bin/sh
+printf '%s\n' "$@" > arguments
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"model":"fixture"}}}\n' "$id"
+done
+"#;
+        crate::process::write_executable(&executable, script);
+        let provider = Claude::new(ClaudeConfig {
+            executable,
+            config_dir: Some(cwd.join("missing-store")),
+            ..Default::default()
+        });
+        let id = uuid::Uuid::new_v4().to_string();
+        let session = provider
+            .resume_session_in(&id, cwd.clone(), session::Settings::default())
+            .await
+            .unwrap();
+        assert_eq!(session.id(), id);
+        assert!(session.info().restored);
+        assert_eq!(session.info().cwd, cwd);
+        let args = std::fs::read_to_string(cwd.join("arguments")).unwrap();
+        assert!(args.contains(&format!("--resume={id}\n")));
+        session.close().await.unwrap();
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
 
     /// As Claude Code 2.1.330 lists its models.
     #[test]
